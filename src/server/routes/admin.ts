@@ -10,6 +10,7 @@ import { indexSession, deindexSession } from '../lib/chat-indexer.ts'
 import { EMBED_MAX_INPUT_CHARS, SMALL_MODEL_INPUT_CHARS, researchMaxTokens as researchMaxTokensSetting } from '../lib/llm.ts'
 import { DEFAULT_MAX_URL_CONTEXT_CHARS, MIN_URL_CONTEXT_CHARS, SCRAPE_MAX_CHARS } from '../lib/fetch-url.ts'
 import { randomUUID, randomInt } from 'crypto'
+import { rateLimitByUser, inviteLimiter } from '../lib/rate-limit.ts'
 import { hashPassword } from '../lib/auth.ts'
 import { authMiddleware, adminMiddleware, type AppEnv } from '../middleware/auth.ts'
 import { getChatModel, getSmallModel, getThinkingModel, getEmbeddingModel, modelTarget, languageModel } from '../lib/llm.ts'
@@ -50,8 +51,13 @@ function generateTempPassword(): string {
     Array.from({ length: n }, () => set[randomInt(set.length)]).join('')
   const chars = pick('ABCDEFGHJKLMNPQRSTUVWXYZ', 3) + pick('abcdefghijkmnpqrstuvwxyz', 5)
     + pick('23456789', 3) + pick('!@#$%&*?', 2)
-  // Shuffle so the character classes aren't in a predictable order.
-  return chars.split('').sort(() => randomInt(2) - 0.5).join('')
+  // Fisher-Yates, so the character classes aren't in a predictable order.
+  const out = chars.split('')
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1)
+    ;[out[i], out[j]] = [out[j], out[i]]
+  }
+  return out.join('')
 }
 
 export const adminRouter = new Hono<AppEnv>()
@@ -400,7 +406,7 @@ adminRouter.post('/reindex-chats', async (c) => {
   return c.json({ ok: true, sessions: sessions.length })
 })
 
-adminRouter.post('/invites',zValidator('json', z.object({ email: z.string().email().optional() })), async (c) => {
+adminRouter.post('/invites', rateLimitByUser(inviteLimiter, 'invites'), zValidator('json', z.object({ email: z.string().email().optional() })), async (c) => {
   const { email } = c.req.valid('json')
   const id = randomUUID()
   const now = new Date()

@@ -1,5 +1,5 @@
 import { isIP } from 'node:net'
-import { and, count, eq, ne } from 'drizzle-orm'
+import { count, eq } from 'drizzle-orm'
 import { db, spaces, chatSessions, spaceMemories, spaceFiles, monitors } from './db.ts'
 import { isBlockedAddress } from './url-guard.ts'
 import { describeModels } from './llm.ts'
@@ -90,13 +90,6 @@ export async function sessionIdsInSpace(spaceId: string): Promise<string[]> {
   const rows = await db.select({ id: chatSessions.id }).from(chatSessions)
     .where(eq(chatSessions.spaceId, spaceId)).all()
   return rows.map(r => r.id)
-}
-
-/** True when any space other than `exceptId` is locked — used only for clearer error text. */
-export async function hasOtherLockedSpace(userId: string, exceptId: string): Promise<boolean> {
-  const row = await db.select({ id: spaces.id }).from(spaces)
-    .where(and(eq(spaces.userId, userId), eq(spaces.offline, true), ne(spaces.id, exceptId))).get()
-  return !!row
 }
 
 /** Model endpoints that are not on this machine or LAN.

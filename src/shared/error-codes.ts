@@ -22,6 +22,8 @@ export type ErrorCode =
   | 'wrong_password'
   // One message: refused before the turn starts
   | 'image_locked'
+  // Monitors
+  | 'monitor_space_locked'
 
 /** The error body every route returns. `code` is optional while routes are still being converted. */
 export interface ApiErrorBody {

@@ -135,7 +135,7 @@ function UserMemoryList() {
                 className="text-xs text-green-400 hover:text-green-300 shrink-0"
                 aria-label={t('common.add')}
               >
-                + Add
+                + {t('common.add')}
               </button>
               <RowAction
                 icon={<X size={14} />}

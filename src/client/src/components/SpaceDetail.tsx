@@ -1,4 +1,5 @@
 import { useEffect, useState, type Dispatch, type SetStateAction } from 'react'
+import { SPACE_NAME_MAX } from '@shared/limits.ts'
 import { Trash2, X } from 'lucide-react'
 import { ChatRow, type ChatSummary } from './ChatRow.tsx'
 import { EmptyState, PRIMARY_BTN, RowAction } from './ui.tsx'
@@ -192,6 +193,7 @@ export function SpaceDetail({
               onChange={e => setNameDraft(e.target.value)}
               onKeyDown={e => { if (e.key === 'Enter') saveName(); if (e.key === 'Escape') setEditingName(false) }}
               onBlur={() => saveName()}
+              maxLength={SPACE_NAME_MAX}
               className="text-lg font-semibold bg-transparent border-b border-indigo-500 text-gray-100 focus:outline-none"
             />
           ) : (
@@ -342,7 +344,7 @@ export function SpaceDetail({
                 >
                   {t('common.clearAll')}
                 </button>
-                <button onClick={() => setNewMemoryOpen(true)} className="text-xs text-blue-400 hover:text-blue-300">+ Add</button>
+                <button onClick={() => setNewMemoryOpen(true)} className="text-xs text-blue-400 hover:text-blue-300">+ {t('common.add')}</button>
               </div>
             )}
           </div>
@@ -383,7 +385,7 @@ export function SpaceDetail({
               />
               <button
                 onClick={() => handleMemoryAlwaysKeep(m.id, !m.alwaysKeep)}
-                className={`shrink-0 text-xs leading-none mt-0.5 transition-colors ${m.alwaysKeep ? 'text-amber-400 hover:text-amber-300' : 'text-gray-700 hover:text-gray-500 md:opacity-0 md:group-hover:opacity-100'}`}
+                className={`shrink-0 text-xs leading-none mt-0.5 transition-colors ${m.alwaysKeep ? 'text-amber-400 hover:text-amber-300' : 'text-gray-700 hover:text-gray-500'}`}
                 title={m.alwaysKeep ? t('memory.alwaysKeptTitle') : t('memory.alwaysKeepTitle')}
                 aria-label={m.alwaysKeep ? t('memory.alwaysKeepUnset') : t('memory.alwaysKeep')}
                 aria-pressed={m.alwaysKeep}
@@ -440,7 +442,7 @@ export function SpaceDetail({
               {editingMemoryId !== m.id && (
                 <button
                   onClick={() => { setMemoryDraft(m.content); setEditingMemoryId(m.id) }}
-                  className="text-gray-700 hover:text-gray-400 text-xs shrink-0 md:opacity-0 md:group-hover:opacity-100 transition-opacity"
+                  className="text-gray-700 hover:text-gray-400 text-xs shrink-0"
                   aria-label={t('common.edit')}
                 >
                   ✎
@@ -466,7 +468,7 @@ export function SpaceDetail({
               className="flex items-center gap-1.5 text-sm font-medium text-gray-400 hover:text-gray-200"
             >
               <span>{filesSectionOpen ? '▾' : '▸'}</span>
-              Tagged resources ({taggedFiles.length})
+              {t('space.taggedResources', { count: taggedFiles.length })}
             </button>
             {filesSectionOpen && (
               <button

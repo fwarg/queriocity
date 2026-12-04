@@ -2,7 +2,7 @@ import React, { createContext, useContext, useState } from 'react'
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter'
 import { oneDark, oneLight } from 'react-syntax-highlighter/dist/esm/styles/prism'
 import { Download, Sparkles } from 'lucide-react'
-import { downloadGeneratedImage } from '../lib/image-download.ts'
+import { downloadGeneratedImage, isOwnImageUrl } from '../lib/image-download.ts'
 import { markSvg } from '@shared/ai-provenance.ts'
 import { useT } from '../lib/i18n.tsx'
 import { useTheme } from '../lib/theme.ts'
@@ -24,12 +24,31 @@ function AiBadge() {
   const t = useT()
   return (
     <span className="inline-flex items-center gap-1 text-[11px] text-gray-500" title={t('message.aiBadge')}>
-      <Sparkles size={11} /> AI-generated
+      <Sparkles size={11} /> {t('message.aiBadgeShort')}
     </span>
   )
 }
 
+function hostOf(url: string): string {
+  try { return new URL(url).host || url } catch { return url }
+}
+
+/** A remote image as a link: loading it by itself would send its URL, perhaps written by the model. */
+function RemoteImageLink({ url, alt }: { url: string; alt: string }) {
+  const t = useT()
+  return (
+    <a href={url} target="_blank" rel="noopener noreferrer nofollow" title={url} className="text-blue-400 hover:underline">
+      {t('message.remoteImage', { name: alt || hostOf(url) })}
+    </a>
+  )
+}
+
 export function ImageBlock({ url, alt }: { url: string; alt: string }) {
+  if (!isOwnImageUrl(url)) return <RemoteImageLink url={url} alt={alt} />
+  return <OwnImage url={url} alt={alt} />
+}
+
+function OwnImage({ url, alt }: { url: string; alt: string }) {
   const t = useT()
   const caption = useContext(ImageCaptionContext)
   const [error, setError] = useState('')
@@ -66,7 +85,7 @@ function SvgBlock({ svg }: { svg: string }) {
   }
   return (
     <div className="my-2">
-      <img src={dataUri} alt="SVG output" className="max-w-full rounded border border-gray-700 bg-white" />
+      <img src={dataUri} alt={t('message.svgAlt')} className="max-w-full rounded border border-gray-700 bg-white" />
       <div className="mt-1 flex items-center gap-3">
         <button onClick={handleDownload} className="flex items-center gap-1 text-xs text-gray-400 hover:text-gray-200">
           <Download size={12} /> {t('message.downloadSvg')}

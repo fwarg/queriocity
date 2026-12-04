@@ -1,4 +1,5 @@
 import type { Dispatch, SetStateAction } from 'react'
+import { HISTORY_SEARCH_MAX } from '@shared/limits.ts'
 import { ViewTabs } from './ViewTabs.tsx'
 import { MonitorsView } from './MonitorsView.tsx'
 import { SectionHeader } from './SectionHeader.tsx'
@@ -74,6 +75,7 @@ export function ChatsView({
       <input
         type="search"
         placeholder={t('chat.searchAllPlaceholder')}
+        title={t('chat.searchHint')}
         value={history.search}
         onChange={e => history.setSearch(e.target.value)}
         className="px-3 py-2 rounded-lg bg-gray-800 border border-gray-700 text-sm text-gray-300 focus:outline-none focus:border-indigo-500 mb-1"
@@ -81,6 +83,8 @@ export function ChatsView({
       {history.results !== null && (
         <p className="text-xs text-gray-500 mb-1">
           {history.results.length === 0 ? t('common.noResults') : t('common.results', { count: history.results.length })}
+          {history.results.length >= HISTORY_SEARCH_MAX && ` · ${t('chat.searchNewestOnly', { count: HISTORY_SEARCH_MAX })}`}
+          {' · '}{t('chat.searchHint')}
         </p>
       )}
       {(history.results ?? history.sessions).length === 0 && !history.search ? (

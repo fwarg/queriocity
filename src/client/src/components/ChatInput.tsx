@@ -376,8 +376,8 @@ export function ChatInput({ models = [], modelId = '', defaultModel, onModelChan
         {onModelChange && <ModelPicker models={models} value={modelId} onChange={onModelChange} defaultModel={defaultModel} />}
         <span className="flex-1" />
         {isFlash && (
-          <span className={isOverLimit ? 'text-red-400' : 'text-gray-500'}>
-            {value.length}/{FLASH_MAX}
+          <span className={isOverLimit ? 'text-red-400' : 'text-gray-500'} title={t('input.flashLimit', { max: FLASH_MAX })}>
+            {isOverLimit && `${t('input.flashTooLong')} `}{value.length}/{FLASH_MAX}
           </span>
         )}
         {sourcesPicker && (
@@ -474,6 +474,7 @@ export function ChatInput({ models = [], modelId = '', defaultModel, onModelChan
               key={i}
               type="button"
               onClick={() => { setValue(s); setSuggestions([]) }}
+              title={s}
               className="px-2 py-0.5 rounded-full text-xs bg-gray-700 text-gray-300 hover:bg-gray-600 hover:text-gray-50 border border-gray-600 truncate max-w-60"
             >
               {s}
@@ -525,6 +526,7 @@ export function ChatInput({ models = [], modelId = '', defaultModel, onModelChan
           onChange={e => { setValue(e.target.value); handleSuggestionFetch(e.target.value) }}
           onKeyDown={handleKey}
           placeholder={t('input.placeholder')}
+          aria-label={t('input.label')}
           disabled={disabled}
         />
         {/* 2×2 rather than a column of four: stacked, these ran far taller than the three-row

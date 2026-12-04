@@ -32,7 +32,7 @@ export function validateConfig(): void {
     warn('THINKING_MODEL is unset — thorough mode with thinking and memory consolidation use CHAT_MODEL instead.')
   }
   if (process.env.ALLOWED_ORIGIN === '*') {
-    warn('ALLOWED_ORIGIN=* allows any website to call this API with the user\'s cookie. Unset it for same-origin only.')
+    warn('ALLOWED_ORIGIN=* is ignored (any website could call this API with the user\'s cookie), so CORS stays same-origin only. Set it to the one origin that needs access, or unset it.')
   }
   if (process.env.COOKIE_SECURE === 'false') {
     warn('COOKIE_SECURE=false — the session cookie is sent over plain http. Intended for local development only.')

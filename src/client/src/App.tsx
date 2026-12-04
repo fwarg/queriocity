@@ -241,9 +241,12 @@ export default function App() {
     // `activeSpaceIsCollection` is a dependency so promotion fills the list in without reopening.
     setSpaceChats(null)
     if (!currentSpaceId || activeSpaceIsCollection) return
+    // A slower answer for the space left behind must not fill in this one's list.
+    let current = true
     fetchHistory(history.sort, 0, currentSpaceId)
-      .then(({ items }) => setSpaceChats(items))
-      .catch(err => { setSpaceChats([]); setSpaceError(errorMessage(t, err, t('space.loadFailed'))) })
+      .then(({ items }) => { if (current) setSpaceChats(items) })
+      .catch(err => { if (!current) return; setSpaceChats([]); setSpaceError(errorMessage(t, err, t('space.loadFailed'))) })
+    return () => { current = false }
   }, [currentSpaceId, activeSpaceIsCollection])
 
   useEffect(() => {
@@ -427,7 +430,8 @@ export default function App() {
   }
 
   function handleCreateSpace(name: string, kind: SpaceKind) {
-    createSpace(name, kind).then(s => setSpaces(prev => [...prev, s])).catch(() => {})
+    createSpace(name, kind).then(s => setSpaces(prev => [...prev, s]))
+      .catch(err => setSpaceError(errorMessage(t, err, t('space.createFailed'))))
   }
 
   /** One-way, and stated as such before it happens: the server refuses the reverse. */
@@ -486,12 +490,22 @@ export default function App() {
       if (res.ok) return
       setSpaces(prev => prev.map(s => s.id === id ? { ...s, offline: !next } : s))
       setSpaceError(res.error ?? t('space.lockChangeFailed'))
-    }).catch(() => {})
+    }).catch(err => {
+      setSpaces(prev => prev.map(s => s.id === id ? { ...s, offline: !next } : s))
+      setSpaceError(errorMessage(t, err, t('space.lockChangeFailed')))
+    })
   }
 
   function handleSpaceRename(id: string, name: string) {
+    const before = spaces.find(s => s.id === id)?.name
+    const revert = (error: string) => {
+      if (before !== undefined) setSpaces(prev => prev.map(s => s.id === id && s.name === name ? { ...s, name: before } : s))
+      setSpaceError(error)
+    }
     setSpaces(prev => prev.map(s => s.id === id ? { ...s, name } : s))
-    updateSpace(id, { name }).catch(() => {})
+    updateSpace(id, { name })
+      .then(res => { if (!res.ok) revert(res.error ?? t('space.renameFailed')) })
+      .catch(err => revert(errorMessage(t, err, t('space.renameFailed'))))
   }
 
   function handleAssignToSpace(chatId: string, spaceId: string | null) {

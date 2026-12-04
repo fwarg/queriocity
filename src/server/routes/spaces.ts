@@ -4,6 +4,7 @@ import { eq, and, sql, count } from 'drizzle-orm'
 import { zValidator } from '@hono/zod-validator'
 import { discardRun } from '../lib/stream-buffer.ts'
 import { z } from 'zod'
+import { SPACE_NAME_MAX } from '../../shared/limits.ts'
 import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
 import { randomUUID } from 'crypto'
 import { canUnlock, describeContents, monitorsInSpace, sessionIdsInSpace } from '../lib/space-lock.ts'
@@ -58,7 +59,7 @@ spacesRouter.get('/', async (c) => {
 })
 
 spacesRouter.post('/', zValidator('json', z.object({
-  name: z.string().min(1).max(100),
+  name: z.string().min(1).max(SPACE_NAME_MAX),
   kind: z.enum(['space', 'collection']).optional().default('space'),
   // Settable at creation so the recommended flow — lock the space *before* putting anything in it —
   // needs no second call, and so the lock is in place before the first document arrives.
@@ -81,7 +82,7 @@ spacesRouter.post('/', zValidator('json', z.object({
  *  The lock is asymmetric on purpose — see canUnlock in lib/space-lock.ts — and so is the kind:
  *  a collection may become a space, never the reverse. */
 spacesRouter.patch('/:id', zValidator('json', z.object({
-  name: z.string().min(1).max(100).optional(),
+  name: z.string().min(1).max(SPACE_NAME_MAX).optional(),
   offline: z.boolean().optional(),
   kind: z.enum(['space', 'collection']).optional(),
 })), async (c) => {

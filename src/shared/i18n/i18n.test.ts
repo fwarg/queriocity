@@ -118,6 +118,7 @@ describe('error codes', () => {
     'invite_required', 'invite_invalid', 'invite_used', 'invite_expired', 'invite_email_mismatch',
     'no_credentials', 'wrong_password',
     'image_locked',
+    'monitor_space_locked',
   ]
 
   test('every code has a catalog entry', () => {

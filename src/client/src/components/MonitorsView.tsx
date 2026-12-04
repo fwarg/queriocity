@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { SectionHeader } from './SectionHeader.tsx'
 import { useConfirm } from './confirm.tsx'
 import { EmptyState, ErrorBanner, PRIMARY_BTN, RowAction } from './ui.tsx'
@@ -76,6 +76,15 @@ function MonitorCard({ monitor, onEdit, onDelete, onRun, onOpenSession, isGlobal
   const [loadingRuns, setLoadingRuns] = useState(false)
   const [running, setRunning] = useState(false)
   const [runError, setRunError] = useState('')
+
+  // A newer run (from the schedule, seen on refetch) makes the loaded list stale.
+  const lastRunAt = monitor.lastRunAt
+  const expandedRef = useRef(expanded)
+  expandedRef.current = expanded
+  useEffect(() => {
+    if (expandedRef.current) fetchMonitorRuns(monitor.id).then(setRuns).catch(() => {})
+    else setRuns([])
+  }, [monitor.id, lastRunAt])
 
   async function toggleExpand() {
     if (!expanded && runs.length === 0) {
@@ -207,6 +216,14 @@ export function MonitorsView({ spaces, isAdmin, timezone, onOpenSession, onCount
 
   useEffect(() => {
     fetchMonitors().then(setMonitors).catch(err => setError(errorMessage(t, err, t('common.loadFailed'))))
+  }, [])
+
+  // Monitors run on the server's schedule, so coming back to the tab is when new results may exist.
+  useEffect(() => {
+    const reload = () => { if (document.visibilityState === 'visible') fetchMonitors().then(setMonitors).catch(() => {}) }
+    document.addEventListener('visibilitychange', reload)
+    window.addEventListener('focus', reload)
+    return () => { document.removeEventListener('visibilitychange', reload); window.removeEventListener('focus', reload) }
   }, [])
 
   useEffect(() => { onCountChange?.(monitors.length) }, [monitors.length, onCountChange])

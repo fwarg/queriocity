@@ -72,3 +72,10 @@ export async function downloadGeneratedImage(url: string, filename: string, capt
   )
   save(new Blob([marked as BlobPart], { type: 'image/png' }), filename)
 }
+
+/** Whether an image URL is this app's own (a root-relative path, data: or blob:), so showing it
+ *  sends nothing anywhere; a remote image in an answer could carry conversation text in its URL. */
+export function isOwnImageUrl(src: string): boolean {
+  if (/^(data:image\/|blob:)/i.test(src)) return true
+  return src.startsWith('/') && !src.startsWith('//') && !src.startsWith('/\\')
+}

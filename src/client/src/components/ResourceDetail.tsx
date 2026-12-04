@@ -350,6 +350,7 @@ function SpaceTags({ detail, onChanged }: { detail: Detail; onChanged: () => voi
   const t = useT()
   const [spaces, setSpaces] = useState<Space[]>([])
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
 
   useEffect(() => { fetchSpaces().then(setSpaces).catch(() => {}) }, [])
 
@@ -358,8 +359,10 @@ function SpaceTags({ detail, onChanged }: { detail: Detail; onChanged: () => voi
 
   async function change(action: Promise<void>) {
     setBusy(true)
-    try { await action; onChanged() } catch { /* the reload below shows the true state either way */ }
-    finally { setBusy(false) }
+    setError('')
+    try { await action } catch (e) { setError(errorMessage(t, e, t('resource.spaceTagFailed'))) }
+    // Reloaded either way: a failure may have left the change half-made.
+    finally { setBusy(false); onChanged() }
   }
 
   return (
@@ -396,6 +399,7 @@ function SpaceTags({ detail, onChanged }: { detail: Detail; onChanged: () => voi
           ))}
         </select>
       )}
+      {error && <p role="alert" className="w-full text-xs text-red-400">{error}</p>}
     </div>
   )
 }
@@ -497,16 +501,19 @@ function ConfidentialToggle({ detail, onChanged }: { detail: Detail; onChanged: 
     }
   }
   return (
+    <>
+    {error && <span role="alert" className="self-center text-xs text-red-400">{error}</span>}
     <button
       onClick={toggle}
       disabled={busy}
-      title={error || t(detail.confidentialOwn ? 'resource.unmarkConfidentialTitle' : 'resource.markConfidentialTitle')}
+      title={t(detail.confidentialOwn ? 'resource.unmarkConfidentialTitle' : 'resource.markConfidentialTitle')}
       aria-pressed={detail.confidentialOwn}
       className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-sm disabled:opacity-50 ${detail.confidentialOwn ? 'bg-amber-700 hover:bg-amber-600 text-white' : 'bg-gray-700 hover:bg-gray-600'}`}
     >
       {detail.confidentialOwn ? <EyeOff size={14} /> : <Eye size={14} />}
       {t('resource.confidential')}
     </button>
+    </>
   )
 }
 

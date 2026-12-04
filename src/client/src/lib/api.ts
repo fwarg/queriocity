@@ -1240,11 +1240,7 @@ export async function deleteMonitor(id: string): Promise<void> {
 }
 
 export async function triggerMonitorRun(id: string): Promise<void> {
-  const res = await fetch(`${BASE}/monitors/${id}/run`, { method: 'POST' })
-  if (!res.ok) {
-    const { error } = await res.json().catch(() => ({ error: 'Run failed' }))
-    throw new Error(error ?? 'Run failed')
-  }
+  await send(`${BASE}/monitors/${id}/run`, 'Run failed', { method: 'POST' })
 }
 
 export async function fetchMonitorRuns(id: string): Promise<MonitorRun[]> {

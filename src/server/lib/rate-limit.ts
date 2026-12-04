@@ -71,8 +71,9 @@ const perMinute = (envVar: string, fallback: number) =>
 /** Per-user limits on the endpoints that cost real model/browser time. 0 disables a limit. */
 export const chatLimiter = perMinute('RATE_LIMIT_CHAT_PER_MIN', 30)
 export const suggestLimiter = perMinute('RATE_LIMIT_SUGGEST_PER_MIN', 60)
-export const imageLimiter = perMinute('RATE_LIMIT_IMAGE_PER_MIN', 10)
 export const ingestLimiter = perMinute('RATE_LIMIT_INGEST_PER_MIN', 10)
+/** Fixed: admins only, so it is a brake on a stolen admin session or a runaway script. */
+export const inviteLimiter = new RateLimiter(20, 60_000)
 
 /** Middleware form, keyed on the authenticated user — must run after authMiddleware. */
 export function rateLimitByUser(limiter: RateLimiter, label: string): MiddlewareHandler<AppEnv> {

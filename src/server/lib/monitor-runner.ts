@@ -70,17 +70,20 @@ export async function runDueMonitors(): Promise<void> {
           userIds = monitor.userId ? [monitor.userId] : []
         }
 
+        let ran = false
         for (const userId of userIds) {
           try {
-            await runMonitorForUser(monitor, userId)
+            if (await runMonitorForUser(monitor, userId)) ran = true
           } catch (e) {
             console.error(`[monitor] run failed for monitor=${monitor.id} user=${userId}:`, e)
           }
         }
 
+        // Rescheduled either way, so a skipped monitor is not retried every tick; only a run that
+        // happened moves "last run", so a skipped one does not look fresh.
         const nextRunAt = computeNextRunAt(monitor.intervalMinutes, monitor.preferredHour, monitor.timezone, now)
         console.log(`  [monitor] "${monitor.name}" next run scheduled for ${nextRunAt.toISOString()}`)
-        await db.update(monitors).set({ nextRunAt, lastRunAt: now, updatedAt: now }).where(eq(monitors.id, monitor.id))
+        await db.update(monitors).set({ nextRunAt, ...(ran ? { lastRunAt: now } : {}), updatedAt: now }).where(eq(monitors.id, monitor.id))
       } catch (e) {
         console.error(`[monitor] processing failed for monitor=${monitor.id}:`, e)
       }
@@ -90,24 +93,26 @@ export async function runDueMonitors(): Promise<void> {
   }
 }
 
+/** False when the monitor's space is locked and nothing ran. */
 export async function runMonitorNow(
   monitor: typeof monitors.$inferSelect,
   userId: string,
-): Promise<void> {
-  await runMonitorForUser(monitor, userId)
+): Promise<boolean> {
+  return runMonitorForUser(monitor, userId)
 }
 
+/** False when skipped because the monitor's space is locked. */
 async function runMonitorForUser(
   monitor: typeof monitors.$inferSelect,
   userId: string,
-): Promise<void> {
+): Promise<boolean> {
   // Both routes that assign a space refuse a locked one, and locking now refuses a space holding
   // monitors — but a monitor assigned before either guard existed would still run here, and the
   // executor passes no `locked` to the researcher. Checked at the point of use, where it is the
   // last thing standing between a scheduled web search and a locked space.
   if (await isSpaceLocked(monitor.spaceId)) {
     console.warn(`  [monitor] skipped "${monitor.name}" — space ${monitor.spaceId} is locked`)
-    return
+    return false
   }
 
   console.log(`  [monitor] running "${monitor.name}" for user=${userId}`)
@@ -146,6 +151,7 @@ async function runMonitorForUser(
   await db.update(monitors).set({ lastRunAt: now, updatedAt: now }).where(eq(monitors.id, monitor.id))
 
   await pruneRuns(monitor.id, userId, monitor.keepCount)
+  return true
 }
 
 async function pruneRuns(monitorId: string, userId: string, keepCount: number): Promise<void> {

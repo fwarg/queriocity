@@ -4,6 +4,7 @@ import type { TranslationKey } from '@shared/i18n/index.ts'
 import { Modal } from './Modal.tsx'
 import { fetchFeeds, type Monitor, type Space, type FeedRegion } from '../lib/api.ts'
 import { ChevronDown, ChevronRight } from 'lucide-react'
+import { MONITOR_PROMPT_MAX } from '@shared/limits.ts'
 
 interface Props {
   initial?: Monitor
@@ -185,6 +186,7 @@ export function MonitorEditor({ initial, spaces, timezone, onSave, onClose, isGl
               <textarea
                 value={promptText}
                 onChange={e => setPromptText(e.target.value)}
+                maxLength={MONITOR_PROMPT_MAX}
                 rows={4}
                 className="w-full rounded bg-gray-800 border border-gray-700 px-2.5 py-2 text-sm text-gray-100 focus:outline-none focus:border-blue-500 resize-y font-mono"
                 placeholder={t(feedSources.length > 0 ? 'monitorEdit.promptFeedsPlaceholder' : 'monitorEdit.promptPlaceholder')}

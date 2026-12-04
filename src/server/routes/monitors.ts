@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
+import { MONITOR_PROMPT_MAX } from '../../shared/limits.ts'
 import { db, monitors, monitorSubscriptions, monitorRuns, users, parseSettings } from '../lib/db.ts'
 import { eq, and, or, desc } from 'drizzle-orm'
 import { randomUUID } from 'crypto'
@@ -16,7 +17,7 @@ monitorsRouter.use('*', authMiddleware)
 
 const monitorBody = z.object({
   name: z.string().min(1).max(100),
-  promptText: z.string().min(1).max(10000),
+  promptText: z.string().min(1).max(MONITOR_PROMPT_MAX),
   focusMode: z.enum(MONITOR_MODES).default('balanced'),
   intervalMinutes: z.number().int().min(60),
   keepCount: z.number().int().min(1).max(20).default(3),
@@ -276,7 +277,7 @@ monitorsRouter.post('/:id/run', async (c) => {
   }
 
   try {
-    await runMonitorNow(monitor, userId)
+    if (!await runMonitorNow(monitor, userId)) return c.json({ error: 'Not run: the monitor\'s space is locked, and a monitor searches the web.', code: 'monitor_space_locked' }, 409)
     return c.json({ ok: true })
   } catch (e) {
     return c.json({ error: e instanceof Error ? e.message : 'Run failed' }, 500)

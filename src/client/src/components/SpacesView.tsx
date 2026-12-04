@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { SPACE_NAME_MAX } from '@shared/limits.ts'
 import { Eye, EyeOff, Lock, Unlock, MessagesSquare, Library, Trash2 } from 'lucide-react'
 import { SectionHeader } from './SectionHeader.tsx'
 import type { TopicId } from '@shared/guide/index.ts'
@@ -69,6 +70,7 @@ export function SpacesView({ spaces, onOpen, onCreate, onToggleLock, onDelete }:
                 onChange={e => setDraft(e.target.value)}
                 onKeyDown={e => { if (e.key === 'Enter') submit(); if (e.key === 'Escape') { setCreating(null); setDraft('') } }}
                 onBlur={submit}
+                maxLength={SPACE_NAME_MAX}
                 placeholder={t(section.kind === 'collection' ? 'collection.namePlaceholder' : 'space.namePlaceholder')}
                 className="px-3 py-2 rounded bg-gray-800 border border-gray-700 text-sm text-gray-200 focus:outline-none focus:border-blue-500"
               />

@@ -43,6 +43,8 @@ function rememberRender(url: string | undefined, settings: RenderSettings) {
 }
 
 const IMAGE_MD_RE = /!\[.*?\]\((\/images\/[\w-]+\/[\w-]+\.png)\)/g
+/** Prompts are user content: logs keep only enough to recognise one. */
+const clip = (text: string) => text.length > 60 ? `${text.slice(0, 60)}…` : text
 const isLocalImage = (url: string) => /^\/images\//.test(url)
 
 // Shared by the tool schema and the leaked-call recovery below, which validates a call the
@@ -110,7 +112,7 @@ class ImageJob {
     const usedSeed = seed ?? randomSeed()
     const usedSteps = resolveSteps(quality, steps)
     const origin = quality ?? (steps ? 'explicit' : 'default')
-    console.log(`  [image] → ${this.baseUrl} (${IMAGE_API})  prompt="${prompt}"  negative="${negative_prompt ?? ''}"  size=${size ?? 'default'}  steps=${usedSteps} (${origin})  seed=${usedSeed}${seed === undefined ? ' (random)' : ''}`)
+    console.log(`  [image] → ${this.baseUrl} (${IMAGE_API})  prompt="${clip(prompt)}"  negative="${clip(negative_prompt ?? '')}"  size=${size ?? 'default'}  steps=${usedSteps} (${origin})  seed=${usedSeed}${seed === undefined ? ' (random)' : ''}`)
     try {
       const bytes = await imageBackend(this.baseUrl).generate({ prompt, size, negativePrompt: negative_prompt, steps: usedSteps, seed: usedSeed })
       await this.saved(bytes, { negativePrompt: negative_prompt, steps: usedSteps, seed: usedSeed })
@@ -140,7 +142,7 @@ class ImageJob {
     // Steps are scaled by 1/strength inside the backend, so report what is actually sent —
     // the tier alone reads like the compensation never happened.
     const sentSteps = IMAGE_API === 'sdapi' ? compensateSteps(usedSteps, strength ?? DEFAULT_EDIT_STRENGTH) : usedSteps
-    console.log(`  [image] edit → ${this.baseUrl} (${IMAGE_API})  prompt="${prompt}"  negative="${usedNegative ?? ''}"${negative_prompt === undefined && usedNegative ? ' (carried)' : ''}  strength=${strength ?? DEFAULT_EDIT_STRENGTH}${strength === undefined ? ' (default)' : ''}  steps=${usedSteps} (${stepOrigin}) → ${sentSteps} sent  seed=${usedSeed}${seedOrigin}`)
+    console.log(`  [image] edit → ${this.baseUrl} (${IMAGE_API})  prompt="${clip(prompt)}"  negative="${clip(usedNegative ?? '')}"${negative_prompt === undefined && usedNegative ? ' (carried)' : ''}  strength=${strength ?? DEFAULT_EDIT_STRENGTH}${strength === undefined ? ' (default)' : ''}  steps=${usedSteps} (${stepOrigin}) → ${sentSteps} sent  seed=${usedSeed}${seedOrigin}`)
     try {
       const image = await readFile(imagePath)
       const bytes = await imageBackend(this.baseUrl).edit({ image, prompt, strength, size, negativePrompt: usedNegative, steps: usedSteps, seed: usedSeed })

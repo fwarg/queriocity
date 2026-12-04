@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { db, sqlite, chatSessions, messages, spaces, spaceMemories, monitorRuns, users, parseSettings } from '../lib/db.ts'
 import { eq, and, desc, ne, count, isNull, or, sql, inArray } from 'drizzle-orm'
 import { zValidator } from '@hono/zod-validator'
+import { HISTORY_SEARCH_MAX } from '../../shared/limits.ts'
 import { z } from 'zod'
 import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
 import { COLLECTION_HOLDS_NO_CHATS } from '../lib/ownership.ts'
@@ -89,8 +90,8 @@ historyRouter.get('/search', async (c) => {
     LEFT JOIN monitor_runs mr ON mr.session_id = cs.id
     WHERE messages_fts MATCH ? AND ${LISTED_CHAT}`
   const results = fts
-    ? sqlite.prepare(`${byTitle} UNION ${byContent} ORDER BY updatedAt DESC LIMIT 100`).all(userId, like, fts, userId)
-    : sqlite.prepare(`${byTitle} ORDER BY updatedAt DESC LIMIT 100`).all(userId, like)
+    ? sqlite.prepare(`${byTitle} UNION ${byContent} ORDER BY updatedAt DESC LIMIT ${HISTORY_SEARCH_MAX}`).all(userId, like, fts, userId)
+    : sqlite.prepare(`${byTitle} ORDER BY updatedAt DESC LIMIT ${HISTORY_SEARCH_MAX}`).all(userId, like)
   return c.json((results as Array<{ lockedBy: string | null }>).map(withLockReasons))
 })
 
