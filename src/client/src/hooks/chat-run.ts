@@ -2,6 +2,7 @@ import type { Dispatch, MutableRefObject, SetStateAction } from 'react'
 import type { Message, Source, FileSource } from '../lib/api.ts'
 import type { LogStep } from '../components/ProgressLog.tsx'
 import type { TFunction } from '../lib/i18n.tsx'
+import type { TranslationKey } from '@shared/i18n/index.ts'
 import type { ContextReport } from '@shared/context.ts'
 import type { AnswerModel, ModelFallbackReason } from '@shared/llm-catalogue.ts'
 import { answerFooterNote } from '../lib/answer-model.ts'
@@ -29,11 +30,40 @@ export interface RunView {
   setAnswerTime: (text: string) => void
   setApproval: Dispatch<SetStateAction<EgressApproval | null>>
   setContext: (report: ContextReport) => void
+  /** The chat's id as the server names it. */
+  setSession: (id: string) => void
   rafRef: MutableRefObject<number>
-  liveSessionRef: MutableRefObject<string | undefined>
+  /** Whether this run is still the one on screen. Everything a run writes goes through
+   *  guardedView, which asks this; it is here too for the writes that are not setters — the
+   *  animation frame a chunk schedules, which belongs to the run now showing an answer and must not
+   *  be cancelled by one the user left. */
+  isCurrent: () => boolean
   /** `lockedBy`: set when the turn locked the chat for good, naming the confidential collections and
    *  resources that did it. */
   onSessionCreated: (id: string, title: string, lockedBy?: string[]) => void
+}
+
+/** The same view, with every write refused once the run is no longer the one on screen — see
+ *  RunBoard in chat-flow.ts.
+ *  A run the user left is still closing: its last chunk may already be read, an animation frame may
+ *  be queued, the `finally` that stores the answer is still to come. */
+export function guardedView(view: Omit<RunView, 'isCurrent'>, isCurrent: () => boolean): RunView {
+  const keep = <Args extends unknown[]>(fn: (...args: Args) => void) => (...args: Args) => {
+    if (isCurrent()) fn(...args)
+  }
+  return {
+    ...view,
+    isCurrent,
+    setStreaming: keep(view.setStreaming),
+    setStreamingThinking: keep(view.setStreamingThinking),
+    setStatus: keep(view.setStatus),
+    setSteps: keep(view.setSteps),
+    setAnswerTime: keep(view.setAnswerTime),
+    setApproval: keep(view.setApproval),
+    setContext: keep(view.setContext),
+    setSession: keep(view.setSession),
+    onSessionCreated: keep(view.onSessionCreated),
+  }
 }
 
 /** One answer being streamed: folds the server's events into the answer and the progress shown. */
@@ -49,6 +79,18 @@ export class ChatRun {
   /** The new chat's first title was weak; the small model may name it once the answer is shown. */
   titlePending = false
   aborted = false
+  /** Why the turn ended with no answer, in the reader's language; empty when the server did not say. */
+  failureNote = ''
+  /** The transient line under the answer, as this run last said it. Kept so a run the user left and
+   *  came back to can show what it was saying rather than a blank line. */
+  lastStatus = ''
+  /** What the run is waiting on the user for, kept for the same reason: a prompt refused by the
+   *  screen guard is not gone, and reopening the chat has to show it again. */
+  approval: EgressApproval | null = null
+  /** The last meter report the run received. */
+  context: ContextReport | undefined
+  /** What the `done` event said about the chat itself, for the sidebar. */
+  session: { sessionId: string; title: string; lockedBy?: string[]; stored: boolean } | undefined
   private readonly blockedEngines: Array<{ engine: string; reason: string }> = []
   // Which picked model answered, or why the pick was refused, for the answer's footer.
   private modelNote = ''
@@ -72,6 +114,11 @@ export class ChatRun {
   /** An image is a response even with no text: image mode stays silent unless it searched. */
   get produced(): boolean {
     return !!this.text || this.images.length > 0
+  }
+
+  /** Why there is no answer, as far as the server said: its own account, and the provider's. */
+  get failureReason(): string {
+    return [this.failureNote, this.errorNote].filter(Boolean).join(' ')
   }
 
   /** The finished answer to append, or null when nothing was produced. */
@@ -113,13 +160,20 @@ export class ChatRun {
         return true
       case 'image':
         this.images.push({ url: chunk.url as string, alt: chunk.alt as string })
-        view.setStatus('')
+        this.setStatus('')
         return true
       case 'status':
         // A status carrying `step` is a log entry; a bare one is the transient line it has
         // always been (errors, and flash, which has a single phase and so no log to build).
+        // A `statusKey` is the server naming a state instead of writing prose: the line is the
+        // reader's own language, and `text` is only what an older client would show.
         if (chunk.step) this.pushStep({ ...(chunk.step as Omit<LogStep, 'startedAt' | 'text'>), text: chunk.text as string })
-        else view.setStatus(chunk.text as string)
+        else this.setStatus(resolveText(chunk, t))
+        return true
+      case 'answer_failed':
+        // The turn is over with nothing to show and the server says why; useChat makes it the
+        // standing line under the question, where a retry sits beside it.
+        this.failureNote = resolveText(chunk, t)
         return true
       case 'sources': this.sources.push(...(chunk.sources as Source[])); return true
       case 'file_sources': this.fileSources.push(...(chunk.sources as FileSource[])); return true
@@ -147,23 +201,37 @@ export class ChatRun {
       case 'session':
         // The server's first event. Stop, resume and egress approvals all address the run by
         // session id, so a new chat has none to give them until this arrives.
-        view.liveSessionRef.current = chunk.sessionId as string
+        view.setSession(chunk.sessionId as string)
         break
+      // The run keeps its own copy of whatever it is waiting on: the prompt for a chat the user left
+      // cannot be answered there, and the guard refuses it — but the question is still parked on the
+      // server, so reopening that chat has to ask again rather than show nothing.
       case 'approval':
-        view.setApproval({
+        this.approval = {
           id: chunk.id as string,
           kind: chunk.kind as 'fetch' | 'search',
           target: chunk.target as string,
           reasons: chunk.reasons as string[],
           expiresAt: Date.now() + (chunk.timeoutMs as number),
-        })
+        }
+        view.setApproval(this.approval)
         break
-      case 'approval_time':
+      case 'approval_time': {
         // Resume correcting a replayed countdown against the server's real deadline.
-        view.setApproval(a => a && a.id === chunk.id ? { ...a, expiresAt: Date.now() + (chunk.timeoutMs as number) } : a)
+        const expiresAt = Date.now() + (chunk.timeoutMs as number)
+        const pending = this.approval
+        if (pending && pending.id === chunk.id) this.approval = { ...pending, expiresAt }
+        view.setApproval(a => (a && a.id === chunk.id ? { ...a, expiresAt } : a))
         break
-      case 'approval_closed': view.setApproval(a => (a && a.id === chunk.id ? null : a)); break
-      case 'context': view.setContext(chunk as unknown as ContextReport); break
+      }
+      case 'approval_closed':
+        if (this.approval?.id === chunk.id) this.approval = null
+        view.setApproval(a => (a && a.id === chunk.id ? null : a))
+        break
+      case 'context':
+        this.context = chunk as unknown as ContextReport
+        view.setContext(this.context)
+        break
       case 'done': this.finish(chunk); break
     }
   }
@@ -171,12 +239,26 @@ export class ChatRun {
   private appendText(delta: string) {
     const { view } = this
     this.text += delta
+    this.setStatus('')
+    // The answer starting is what ends the last step and collapses the log.
+    if (this.log.length && this.log[this.log.length - 1].endedAt === undefined) this.closeSteps()
+    // A run the user left keeps its text but not its place on the screen: the frame it would
+    // schedule belongs to the run now showing an answer, and cancelling that one would leave the new
+    // answer unpainted until its next chunk.
+    if (!view.isCurrent()) return
     cancelAnimationFrame(view.rafRef.current)
     const snap = this.text
     view.rafRef.current = requestAnimationFrame(() => view.setStreaming(snap))
-    view.setStatus('')
-    // The answer starting is what ends the last step and collapses the log.
-    if (this.log.length && this.log[this.log.length - 1].endedAt === undefined) this.closeSteps()
+  }
+
+  private setStatus(text: string) {
+    this.lastStatus = text
+    this.view.setStatus(text)
+  }
+
+  /** The progress log as it stands, for a screen that has to show it again. */
+  get logSteps(): LogStep[] {
+    return [...this.log]
   }
 
   private pushStep(step: Omit<LogStep, 'startedAt'>) {
@@ -208,11 +290,23 @@ export class ChatRun {
         modelNote: [this.collectionNote, this.modelNote, this.errorNote, this.lockNote].filter(Boolean).join(' '),
       }))
     }
-    view.liveSessionRef.current = chunk.sessionId as string
+    view.setSession(chunk.sessionId as string)
     this.storedIds = { user: chunk.userMessageId as string | undefined, assistant: chunk.assistantMessageId as string | undefined }
     this.titlePending = chunk.titlePending === true
-    view.onSessionCreated(chunk.sessionId as string, (chunk.title as string | undefined) ?? this.question.slice(0, 60), chunk.chatLocked === true ? (chunk.lockedBy as string[] ?? []) : undefined)
+    const lockedBy = chunk.chatLocked === true ? (chunk.lockedBy as string[] ?? []) : undefined
+    // Whether the turn left a chat behind at all: with no answer there is nothing stored, and no row
+    // for a new chat either (finishTurn in routes/chat.ts), so a list entry would point at nothing.
+    const stored = chunk.assistantMessageId != null
+    this.session = { sessionId: chunk.sessionId as string, title: (chunk.title as string | undefined) ?? this.question.slice(0, 60), lockedBy, stored }
+    if (stored || lockedBy) view.onSessionCreated(this.session.sessionId, this.session.title, lockedBy)
   }
+}
+
+/** What a server event means for the screen: the translation of the key it names, or the prose it
+ *  brought for a client too old to know the key. */
+function resolveText(chunk: ChatChunk, t: TFunction): string {
+  const key = chunk.statusKey as TranslationKey | undefined
+  return key ? t(key) : (chunk.text as string ?? '')
 }
 
 /** How a whole-collection answer read the collection: its documents in full, or each read for the task. */

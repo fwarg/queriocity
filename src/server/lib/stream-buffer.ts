@@ -29,6 +29,8 @@ export interface LiveRun {
   /** Serialized SSE payloads, in emission order. Index + 1 is the SSE event id. */
   events: string[]
   done: boolean
+  /** Its chat was deleted: whatever the generation still produces must not be stored. */
+  discarded: boolean
   controller: AbortController
   updatedAt: number
   graceTimer?: ReturnType<typeof setTimeout>
@@ -59,7 +61,7 @@ export function startRun(sessionId: string, userId: string): LiveRun {
   const previous = runs.get(sessionId)
   if (previous && !previous.done) abandonRun(previous)
   const run: LiveRun = {
-    sessionId, userId, events: [], done: false,
+    sessionId, userId, events: [], done: false, discarded: false,
     controller: new AbortController(), updatedAt: Date.now(), waiters: [],
     approvals: new Map(),
   }
@@ -171,6 +173,16 @@ export function cancelAbandon(run: LiveRun): void {
 function abandonRun(run: LiveRun): void {
   run.controller.abort()
   finishRun(run)
+}
+
+/** The run's chat is being deleted: stops it and bars what it produced from being stored. A stopped run
+ *  is marked done before its generation has wound down, so one already stopped is barred too. */
+export function discardRun(sessionId: string, userId: string): boolean {
+  const run = runs.get(sessionId)
+  if (!run || run.userId !== userId) return false
+  run.discarded = true
+  if (!run.done) abandonRun(run)
+  return true
 }
 
 /** Explicit stop from the user. Returns false when there is nothing running to stop. */

@@ -962,6 +962,7 @@ export const en = {
   'error.invite_email_mismatch': 'Invite is for a different email address',
   'error.no_credentials': 'No credentials for this account',
   'error.wrong_password': 'Current password is incorrect',
+  'error.image_locked': 'Image generation is unavailable in a locked chat — it would send the prompt to the diffusion server.',
 
   // --- Answer footer ---
   'answer.answeredIn': 'Answered in',
@@ -980,6 +981,11 @@ export const en = {
   'answer.enginesUnavailable': 'search engines unavailable ({engines}) — answered without web results',
   'answer.requestFailed': 'Request failed. Check your connection.',
   'answer.noResponse': 'No response received — search may be temporarily unavailable. Try again.',
+  'answer.displaced': 'Stopped because too many other chats were still answering. Try again.',
+  'answer.emptyResponse': 'The model returned no text. Try again, or restart the model server.',
+  // What a run says while it works: the server names the state, the client words it.
+  'status.thinking': 'Thinking…',
+  'status.choosingMode': 'Choosing how to read the collection…',
 
   // --- Export ---
   'export.menu': 'Export',

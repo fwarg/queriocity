@@ -6,8 +6,8 @@ import { generateText } from 'ai'
 import type { EgressApprovalRequest } from '../lib/researcher.ts'
 import type { SSEStream } from '../lib/researcher-stream.ts'
 import { cacheKey, getCached, setCached } from '../lib/cache.ts'
-import { db, chatSessions, messages, users, parseSettings } from '../lib/db.ts'
-import { eq, and, desc } from 'drizzle-orm'
+import { db, sqlite, chatSessions, messages, users, parseSettings } from '../lib/db.ts'
+import { eq } from 'drizzle-orm'
 import { randomUUID } from 'crypto'
 import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
 import { hasTrustedSearch } from '../lib/search/index.ts'
@@ -60,6 +60,9 @@ const chatSchema = z.object({
   ephemeral: z.boolean().optional(),
   /** Re-answering the last question: replaces the previous answer instead of appending. */
   regenerate: z.boolean().optional(),
+  /** Identifies the last question: its stored id, or the one to store it under. A question already
+   *  stored has its answer replaced; any other is a new turn, whatever its text. */
+  questionId: z.string().min(1).max(100).optional(),
   /** "Notes first": answer from the user's own notes (and the notes they link with) before the web. */
   notesFirst: z.boolean().optional(),
   /** A cloud catalogue model picked for this message only; refused picks fall back to local. */
@@ -70,7 +73,7 @@ const chatSchema = z.object({
   exploreWeb: z.boolean().optional(),
   exploreNotes: z.boolean().optional(),
   /** Library resources whose text the client attached to the message, so a confidential one locks the turn. */
-  attachedFileIds: z.array(z.string()).max(20).optional(),
+  attachedFileIds: z.array(z.string()).max(100).optional(),
   /** The recipe whose chip is in the chat input (lib/recipes.ts); its resources lock the turn like attachments. */
   recipe: z.object({
     name: z.string().min(1).max(100),
@@ -226,14 +229,15 @@ chatRouter.post('/:sessionId/approve', zValidator('json', z.object({
 
 chatRouter.post('/', rateLimitByUser(chatLimiter, 'chat'), zValidator('json', chatSchema), async (c) => {
   const userId = c.get('userId')
-  const { sessionId, spaceId, messages: requestMsgs, focusMode, searchCategories, includeFileIds, includeMemoryIds, collectionIds, ephemeral, regenerate, notesFirst, modelId, collectionMode = 'auto', attachedFileIds, exploreWeb, exploreNotes, recipe, documentIds: requestedDocumentIds } = c.req.valid('json')
+  const { sessionId, spaceId, messages: requestMsgs, focusMode, searchCategories, includeFileIds, includeMemoryIds, collectionIds, ephemeral, regenerate, questionId, notesFirst, modelId, collectionMode = 'auto', attachedFileIds, exploreWeb, exploreNotes, recipe, documentIds: requestedDocumentIds } = c.req.valid('json')
   const sid = sessionId ?? randomUUID()
   const msgs = requestMsgs.map(({ role, content }) => ({ role, content }))
 
   // Both ids come straight from the client: without these checks a known space id leaks
   // another user's memories into this answer, and a known session id appends to their chat.
   if (spaceId && !await ownsSpace(spaceId, userId)) return c.json({ error: 'Not found' }, 404)
-  if (sessionId && await sessionOwnership(sessionId, userId) === 'other') return c.json({ error: 'Not found' }, 404)
+  const ownership = sessionId ? await sessionOwnership(sessionId, userId) : 'free'
+  if (ownership === 'other') return c.json({ error: 'Not found' }, 404)
 
   // Same reason, one id at a time; unlike the two above this filters rather than refusing, because
   // a collection deleted in another tab should let the turn proceed without it rather than fail it.
@@ -243,7 +247,7 @@ chatRouter.post('/', rateLimitByUser(chatLimiter, 'chat'), zValidator('json', ch
 
   const { locked, spaceLocked, lockedBy } = await turnLock(sessionId, spaceId, { collectionIds: collections, fileIds: [...includeFileIds ?? [], ...attachedFileIds ?? [], ...documentIds, ...recipe?.instructionNoteIds ?? [], ...recipe?.exampleFileIds ?? []] })
   if (locked && focusMode === 'image') {
-    return c.json({ error: 'Image generation is unavailable in a locked chat — it would send the prompt to the diffusion server.' }, 409)
+    return c.json({ error: 'Image generation is unavailable in a locked chat — it would send the prompt to the diffusion server.', code: 'image_locked' }, 409)
   }
   if (locked) console.log(`  [lock] locked turn — no ${await hasTrustedSearch() ? 'web search beyond trusted providers' : 'web search'}, URL fetching, image generation or cloud models`)
   // A locked turn in an unlocked space must not leave what it read in that space's memory or
@@ -294,7 +298,7 @@ chatRouter.post('/', rateLimitByUser(chatLimiter, 'chat'), zValidator('json', ch
   // A turn locked by what it read, outside a locked space, locks its chat for good, naming why.
   const firstUser = msgs.find(m => m.role === 'user')?.content ?? ''
   const title = initialChatTitle(firstUser, { documentIds, collections, attachedFileIds, recipeName: recipe?.name })
-  const tail = { sid, userId, msgs, spaceId, regenerate, ephemeral, t0: Date.now(), lockedBy: locked && !spaceLocked ? lockedBy : undefined, spaceWrites, title }
+  const tail = { sid, userId, msgs, spaceId, regenerate, questionId, existing: ownership === 'own', discarded: () => run.discarded, ephemeral, t0: Date.now(), lockedBy: locked && !spaceLocked ? lockedBy : undefined, spaceWrites, title }
 
   // A cache hit is a real turn, not a shortcut around one: it emits the same events and runs the
   // same tail as a generated answer, so the exchange is saved and its citations still resolve.
@@ -324,6 +328,13 @@ chatRouter.post('/', rateLimitByUser(chatLimiter, 'chat'), zValidator('json', ch
     const result = await trackLeftOut(leftOut, () => runTurn(ctx, sink))
     if (leftOut.size) await sink.emit({ type: 'confidential_excluded', count: leftOut.size })
     const aborted = ctx.abortSignal.aborted
+    // An answer that never came, whichever mode ran. Said once, here, rather than each mode
+    // writing its own prose into the answer body: finishTurn stores nothing of such a turn, so the
+    // client keeps the question on screen with this as the standing reason and a retry beside it.
+    if (!aborted && !result.content.trim()) {
+      console.error(`  [chat] ${focusMode} produced no answer text — reporting the turn as failed`)
+      await sink.emit({ type: 'answer_failed', text: 'The model returned no answer text. Try again or restart the model server.', statusKey: 'answer.emptyResponse' })
+    }
     // Without this a failing cloud model reads as an empty answer; the provider's own words say why.
     const error = resolved.observed.error
     const model = answerModelOf(resolved, focusMode, result.answeredBy)
@@ -429,12 +440,17 @@ interface TurnTail {
   fileSources: unknown[]
   spaceId?: string
   regenerate?: boolean
+  questionId?: string
+  /** The chat was stored when the turn began; if it no longer is, it was deleted meanwhile. */
+  existing: boolean
+  /** The chat was deleted while answering, including a new one that had no row to miss. */
+  discarded: () => boolean
   ephemeral?: boolean
   t0: number
   /** Absent for a cached answer, which leaves the stored report of the last real turn in place. */
   context?: ContextReport
-  /** Stopped by the user. With nothing produced, the client withdraws the question, so the
-   *  server must not store it either — it would reappear as a phantom turn on reload. */
+  /** Stopped by the user. With nothing produced the client withdraws the question, and an empty
+   *  turn is not stored at all — a lone question would reappear on reload as a phantom turn. */
   aborted?: boolean
   /** The model that answered. */
   model?: AnswerModel
@@ -453,14 +469,31 @@ interface TurnTail {
  *  background memory/index work. Centralised because four branches ran their own copy and the
  *  cached-answer path quietly omitted all of it — losing the turn from the conversation. */
 async function finishTurn(out: SSEStream, {
-  sid, userId, msgs, fullContent, sources, fileSources, spaceId, regenerate, ephemeral, t0, context, aborted, model, onStored, lockedBy, spaceWrites = true, title: initial,
+  sid, userId, msgs, fullContent, sources, fileSources, spaceId, regenerate, questionId, existing, discarded, ephemeral, t0, context, aborted, model, onStored, lockedBy, spaceWrites = true, title: initial,
 }: TurnTail): Promise<void> {
   const elapsedMs = Date.now() - t0
-  if (ephemeral || (aborted && !fullContent.trim())) {
-    await out.writeSSE({ data: JSON.stringify({ type: 'done', sessionId: sid, elapsedMs, ...(model && { model }) }) })
+  // Nothing worth storing: no answer text, whether the model gave out or the user stopped before
+  // the first word. Storing the question on its own would leave the transcript ending in a question,
+  // so the retry that follows would insert it a second time; the client keeps it on screen instead,
+  // with the reason and a retry beside it. `aborted` needs no test of its own for that.
+  if (ephemeral || !fullContent.trim()) {
+    if (!ephemeral) console.log(`  [chat] nothing stored for ${sid} (${aborted ? 'stopped' : 'no answer'})`)
+    // The unanswered question stays on the client's screen, confidential text included, so the lock
+    // outlives the turn — except one the user stopped, whose question is withdrawn. A new chat has no
+    // row to lock; there the client resends the attachments of its unstored questions instead.
+    const lockedRow = lockedBy && !ephemeral && !aborted
+      ? await db.update(chatSessions).set({ locked: true, lockedBy: JSON.stringify(lockedBy) }).where(eq(chatSessions.id, sid)).returning({ id: chatSessions.id })
+      : []
+    await out.writeSSE({ data: JSON.stringify({ type: 'done', sessionId: sid, elapsedMs, ...(model && { model }), ...(lockedRow.length && { chatLocked: true, lockedBy }) }) })
     return
   }
-  const { title, titlePending, supersededAnswer, userMessageId, assistantMessageId } = await persistMessage(sid, userId, msgs, fullContent, sources, fileSources, initial, spaceId, regenerate, model)
+  const stored = discarded() ? null : await persistMessage(sid, userId, msgs, fullContent, sources, fileSources, initial, existing, spaceId, regenerate, questionId, model)
+  if (!stored) {
+    console.log(`  [chat] ${sid} was deleted while answering — nothing stored`)
+    await out.writeSSE({ data: JSON.stringify({ type: 'done', sessionId: sid, elapsedMs }) })
+    return
+  }
+  const { title, titlePending, supersededAnswer, userMessageId, assistantMessageId } = stored
   onStored?.(assistantMessageId)
   if (lockedBy) await db.update(chatSessions).set({ locked: true, lockedBy: JSON.stringify(lockedBy) }).where(eq(chatSessions.id, sid))
   if (context) await db.update(chatSessions).set({ contextReport: JSON.stringify(context) }).where(eq(chatSessions.id, sid))
@@ -540,6 +573,23 @@ export function recordingStream(stream: SSEStreamingApi, run: LiveRun): SSEStrea
   }
 }
 
+interface StoredMessage { id: string; role: string; content: string }
+
+/** The question being asked again, if it is stored and is the chat's last, with the answer to replace.
+ *
+ *  Matched by id: the same text may be asked twice on purpose. A client that sends no id can only mean
+ *  the last question, and only when it says it is retrying and the text agrees. Read in insertion order
+ *  because `created_at` has one-second resolution. */
+function storedQuestion(sessionId: string, content: string, regenerate: boolean, questionId?: string): { id: string; answer?: StoredMessage } | undefined {
+  const rows = sqlite.query('SELECT id, role, content FROM messages WHERE session_id = ? ORDER BY rowid').all(sessionId) as StoredMessage[]
+  const at = rows.findLastIndex(m => m.role === 'user')
+  const last = rows[at]
+  if (!last) return undefined
+  const same = questionId ? last.id === questionId : regenerate && last.content === content
+  return same ? { id: last.id, answer: rows.slice(at + 1).findLast(m => m.role === 'assistant') } : undefined
+}
+
+/** Stores the exchange; null when its chat was deleted while it was being answered. */
 async function persistMessage(
   sessionId: string,
   userId: string,
@@ -548,10 +598,12 @@ async function persistMessage(
   sources: unknown[],
   fileSources: unknown[],
   initial: InitialTitle,
+  existing: boolean,
   spaceId?: string,
   regenerate = false,
+  questionId?: string,
   model?: AnswerModel,
-): Promise<{ title: string; titlePending: boolean; supersededAnswer?: string; userMessageId?: string; assistantMessageId: string }> {
+): Promise<{ title: string; titlePending: boolean; supersededAnswer?: string; userMessageId?: string; assistantMessageId: string } | null> {
   const now = new Date()
   const assistantMessageId = randomUUID()
   let userMessageId: string | undefined
@@ -562,24 +614,23 @@ async function persistMessage(
   let supersededAnswer: string | undefined
   let supersededId: string | undefined
 
+  if (existing && await sessionOwnership(sessionId, userId) !== 'own') return null
+
   await db.transaction(async (tx) => {
     await tx.insert(chatSessions).values({ id: sessionId, title, autoTitleScope: titlePending ? initial.scope : null, createdAt: now, updatedAt: now, userId, spaceId: spaceId ?? null })
       .onConflictDoUpdate({ target: chatSessions.id, set: { updatedAt: now, graduated: 1 } })
-    if (regenerate) {
-      // The question is already stored from the first attempt — replace only the answer, so a
-      // retry doesn't leave the conversation with duplicate turns. Its text is returned so the
-      // caller can drop its chunks too: deleting the message alone left the rejected answer
-      // searchable through chat RAG.
-      const previous = await tx.select({ id: messages.id, content: messages.content }).from(messages)
-        .where(and(eq(messages.sessionId, sessionId), eq(messages.role, 'assistant')))
-        .orderBy(desc(messages.createdAt)).limit(1).get()
-      if (previous) {
-        supersededAnswer = previous.content
-        supersededId = previous.id
-        await tx.delete(messages).where(eq(messages.id, previous.id))
-      }
+    // The question is already stored: replace only its answer, so a retry doesn't leave duplicate
+    // turns. The old text is returned so the caller can drop its chunks too: deleting the message
+    // alone left the rejected answer searchable through chat RAG.
+    const asked = lastUser && storedQuestion(sessionId, lastUser.content, regenerate, questionId)
+    if (asked) {
+      userMessageId = asked.id
+      supersededAnswer = asked.answer?.content
+      supersededId = asked.answer?.id
+      if (supersededId) await tx.delete(messages).where(eq(messages.id, supersededId))
     } else if (lastUser) {
-      userMessageId = randomUUID()
+      const taken = questionId && await tx.select({ id: messages.id }).from(messages).where(eq(messages.id, questionId)).get()
+      userMessageId = questionId && !taken ? questionId : randomUUID()
       await tx.insert(messages).values({ id: userMessageId, sessionId, role: 'user', content: lastUser.content, pinned: hasAttachment(lastUser.content), createdAt: now })
     }
     await tx.insert(messages).values({ id: assistantMessageId, sessionId, role: 'assistant', content: assistantContent, sources: JSON.stringify(sources), fileSources: JSON.stringify(fileSources), model: model ? JSON.stringify(model) : null, createdAt: now })

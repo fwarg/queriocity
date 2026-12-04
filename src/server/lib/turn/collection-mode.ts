@@ -34,7 +34,7 @@ export async function collectionModeFor(ctx: TurnContext, sink: TurnSink): Promi
   if (asked === 'auto' && !ctx.collections.length && !ctx.documentIds?.length) return 'excerpts'
   if (asked !== 'excerpts' && !collectionIndex(documentSet(ctx), ctx.locked).length) return 'excerpts'
   if (asked !== 'auto') return asked
-  await sink.emit({ type: 'status', text: 'Choosing how to read the collection…' })
+  await sink.emit({ type: 'status', text: 'Choosing how to read the collection…', statusKey: 'status.choosingMode' })
   const choice = await chooseMode(userQueryOf(ctx.msgs), ctx.collections.length, ctx.abortSignal)
   console.log(`  [collection] auto chose ${choice.mode} — ${choice.reason}`)
   await sink.emit({ type: 'collection_mode', mode: choice.mode, reason: choice.reason })

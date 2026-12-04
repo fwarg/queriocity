@@ -1,7 +1,7 @@
 import { runResearcher, maxStepsFor } from '../researcher.ts'
 import { runWriter } from '../writer.ts'
 import { drainResearcherStream } from '../researcher-stream.ts'
-import { RESEARCHER_NOTES_CAP, EMPTY_ANSWER_MESSAGE, runSynthesisFallback } from '../answer.ts'
+import { RESEARCHER_NOTES_CAP, runSynthesisFallback } from '../answer.ts'
 import { describeOutcome, type UrlOutcome } from '../fetch-url.ts'
 import { ThinkExtractor } from '../think-extractor.ts'
 import { rerankSearchResults } from '../reranker.ts'
@@ -34,20 +34,15 @@ export async function runResearchTurn(ctx: TurnContext, sink: TurnSink): Promise
     ? await runThorough(ctx, sink, inputs, progress)
     : await runBalanced(ctx, sink, inputs, progress)
 
-  // Last line of defence: nothing survived the main pass or the fallback. Name the failure in
-  // the answer body — an empty `done` reads to the client as an unreachable server.
-  let content = answer
-  const emptyAnswer = !content.trim()
-  if (emptyAnswer && !ctx.abortSignal.aborted) {
-    console.error(`  [${ctx.focusMode}] empty answer after fallback — reporting failure to the client`)
-    content = EMPTY_ANSWER_MESSAGE
-    await sink.emit({ type: 'text', delta: content })
-  }
-  if (content.length < 50) console.log(`  [debug] short content: ${JSON.stringify(content)}`)
-  console.log(`  [${ctx.focusMode}] done in ${Date.now() - t0}ms, ${content.length} chars`)
-  // Never cache the failure notice — it would be replayed as the answer for every repeat of
-  // this question until the entry expires.
-  return { content, sources, fileSources: inputs.fileSources, cacheable: !emptyAnswer }
+  // Nothing survived the main pass or the fallback. The route reports the failure to the client as
+  // an `answer_failed` event and stores nothing of the turn, so the question stays on screen with a
+  // retry beside it; writing the failure into the answer body instead would store it as an answer.
+  const emptyAnswer = !answer.trim()
+  if (emptyAnswer && !ctx.abortSignal.aborted) console.error(`  [${ctx.focusMode}] empty answer after fallback`)
+  if (answer.length < 50) console.log(`  [debug] short content: ${JSON.stringify(answer)}`)
+  console.log(`  [${ctx.focusMode}] done in ${Date.now() - t0}ms, ${answer.length} chars`)
+  // Never cache an empty answer: it would be replayed for every repeat of this question.
+  return { content: answer, sources, fileSources: inputs.fileSources, cacheable: !emptyAnswer }
 }
 
 /** Progress narration shared by both research modes. */
@@ -153,10 +148,7 @@ async function runThorough(ctx: TurnContext, sink: TurnSink, inputs: ResearchInp
   await sink.step({ kind: 'write' })
   const writerResult = runWriter(ctx.models.chat, finalSources, ctx.msgs, researcherNotes.slice(0, RESEARCHER_NOTES_CAP), ctx.abortSignal, { customPrompt: additionalInstructions(ctx), memoryBlock: inputs.memoryBlock })
   const content = await new AnswerStream(sink, { showThinking: inputs.showThinking }).consume(writerResult.stream, { reasoning: true })
-  if (!content) {
-    console.error('  [writer] produced 0 chars — model may be in a bad state')
-    await sink.emit({ type: 'status', text: 'Model returned empty response. Try again or restart the model server.' })
-  }
+  if (!content) console.error('  [writer] produced 0 chars — model may be in a bad state')
   return { content, sources: finalSources.map(toStoredSource) }
 }
 

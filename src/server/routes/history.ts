@@ -10,6 +10,7 @@ import { deleteSessionImages } from '../lib/image-store.ts'
 import { canMoveChat } from '../lib/space-lock.ts'
 import { deindexContent, deindexSession, indexSession } from '../lib/chat-indexer.ts'
 import { parseLockedBy } from '../lib/files/confidential.ts'
+import { discardRun } from '../lib/stream-buffer.ts'
 import { feedbackFor, setFeedback, deleteFeedback } from '../lib/feedback.ts'
 import { FEEDBACK_REASONS, FEEDBACK_COMMENT_MAX } from '../../shared/feedback.ts'
 
@@ -263,7 +264,9 @@ historyRouter.delete('/:id', async (c) => {
   const session = await db.select().from(chatSessions)
     .where(and(eq(chatSessions.id, id), eq(chatSessions.userId, userId))).get()
 
-  if (!session) return c.json({ error: 'Not found' }, 404)
+  // A chat still answering its first question has no row yet, only a run.
+  const discarded = discardRun(id, userId)
+  if (!session) return discarded ? c.json({ ok: true }) : c.json({ error: 'Not found' }, 404)
 
   const msgs = await db.select({ content: messages.content }).from(messages).where(eq(messages.sessionId, id))
   deindexSession(id)

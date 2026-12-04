@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { db, spaces, chatSessions, spaceMemories, spaceFiles, messages } from '../lib/db.ts'
 import { eq, and, sql, count } from 'drizzle-orm'
 import { zValidator } from '@hono/zod-validator'
+import { discardRun } from '../lib/stream-buffer.ts'
 import { z } from 'zod'
 import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
 import { randomUUID } from 'crypto'
@@ -153,6 +154,7 @@ spacesRouter.delete('/:id', async (c) => {
   if (space.offline) {
     const sessionIds = await sessionIdsInSpace(id)
     for (const sessionId of sessionIds) {
+      discardRun(sessionId, userId)
       const rows = await db.select({ content: messages.content }).from(messages)
         .where(eq(messages.sessionId, sessionId)).all()
       await deleteSessionImages(rows.map(r => r.content))

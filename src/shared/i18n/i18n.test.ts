@@ -117,6 +117,7 @@ describe('error codes', () => {
     'too_many_attempts', 'invalid_credentials', 'email_registered',
     'invite_required', 'invite_invalid', 'invite_used', 'invite_expired', 'invite_email_mismatch',
     'no_credentials', 'wrong_password',
+    'image_locked',
   ]
 
   test('every code has a catalog entry', () => {

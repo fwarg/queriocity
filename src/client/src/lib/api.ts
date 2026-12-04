@@ -93,6 +93,10 @@ export interface FileSource { title: string; url: string; label: string }
 export interface Message {
   /** The stored row's id; absent on a message still streaming or not yet reloaded. */
   id?: string
+  /** A question's identity before it is stored, the same on every attempt at it. */
+  turnId?: string
+  /** Library resources attached to a question as text. */
+  attachedFileIds?: string[]
   role: 'user' | 'assistant'
   content: string
   sources?: Source[]
@@ -227,6 +231,7 @@ export async function* streamChat(
   exploreNotes?: boolean,
   recipe?: ActiveRecipe,
   documentIds?: string[],
+  questionId?: string,
 ): AsyncGenerator<{ type: string; [k: string]: unknown }> {
   const res = await fetch(`${BASE}/chat`, {
     method: 'POST',
@@ -248,6 +253,7 @@ export async function* streamChat(
       ...(includeMemoryIds?.length ? { includeMemoryIds } : {}),
       ...(collectionIds?.length ? { collectionIds } : {}),
       ...(regenerate ? { regenerate: true } : {}),
+      ...(questionId ? { questionId } : {}),
       ...(notesFirst ? { notesFirst: true } : {}),
       ...(modelId ? { modelId } : {}),
       // A space chat reads its own resources in the chosen mode too, with no collection picked.
@@ -262,9 +268,10 @@ export async function* streamChat(
   })
 
   if (!res.ok || !res.body) {
-    let detail = ''
-    try { detail = (await res.json()).error ?? '' } catch {}
-    throw new Error(detail || `Chat error: ${res.status}`)
+    // The `code` is what the client turns into its own language. The text is only what a client too
+    // old to know that code can show, so an uncoded failure is left without one: errorText in
+    // hooks/chat-flow.ts falls back to a localized line.
+    throw await apiError(res, '')
   }
 
   // The server keeps generating for a grace period after a dropped connection and buffers

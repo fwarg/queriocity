@@ -958,6 +958,7 @@ export const sv: Catalog = {
   'error.invite_email_mismatch': 'Inbjudan gäller en annan e-postadress',
   'error.no_credentials': 'Det finns inga inloggningsuppgifter för det här kontot',
   'error.wrong_password': 'Nuvarande lösenord är fel',
+  'error.image_locked': 'Bildgenerering är inte tillgänglig i en låst chatt — den skulle skicka beskrivningen till bildservern.',
 
   // --- Sidfot under svaret ---
   'answer.answeredIn': 'Svarade på',
@@ -976,6 +977,11 @@ export const sv: Catalog = {
   'answer.enginesUnavailable': 'sökmotorerna är otillgängliga ({engines}) — svarade utan webbresultat',
   'answer.requestFailed': 'Begäran misslyckades. Kontrollera din anslutning.',
   'answer.noResponse': 'Inget svar togs emot — sökningen kan vara tillfälligt otillgänglig. Försök igen.',
+  'answer.displaced': 'Stoppades eftersom för många andra chattar fortfarande besvarades. Försök igen.',
+  'answer.emptyResponse': 'Modellen gav ingen text. Försök igen, eller starta om modellservern.',
+  // What a run says while it works: the server names the state, the client words it.
+  'status.thinking': 'Tänker…',
+  'status.choosingMode': 'Väljer hur samlingen läses…',
 
   // --- Export ---
   'export.menu': 'Exportera',

@@ -1,0 +1,1354 @@
+# Development notes
+
+Research, candidate plans and implementation notes. Each section states its own status.
+
+- [1. Search providers as plugins](#1-search-providers-as-plugins)
+- [2. Zettelkasten-style organisation](#2-zettelkasten-style-organisation)
+- [3. Long chats: context visibility and pinning](#3-long-chats-context-visibility-and-pinning)
+- [7. Open Knowledge Format](#7-open-knowledge-format-researched-2026-10-17)
+- [8. Agent Skills and recipes](#8-agent-skills-and-recipes-researched-2026-10-17)
+- [9. Chat titles](#9-chat-titles-implemented-2026-10-19)
+- [10. Tags that grow organically](#10-tags-that-grow-organically-implemented-2026-10-20)
+- [11. Future](#11-future)
+- [12. Learning from feedback (WikiSkill)](#12-learning-from-feedback-wikiskill-started-2026-11-19)
+
+---
+
+## 1. Search providers as plugins
+
+### 1.1 Inventory: what searches today
+
+| Source | Where | Role today |
+|---|---|---|
+| SearXNG | `src/server/lib/searxng.ts` | Primary meta-engine. Configured with `SEARXNG_ENGINES`, `SEARCH_DEFAULT_CATEGORIES` and `SEARCH_MAJOR_ENGINES`. Reports which engine produced each result. |
+| spejaren | `src/server/lib/spejaren.ts` | Small-web index with **two** roles. (1) Search, which gets reserved slots (`SPEJAREN_COUNT`) and is interleaved in by `mergeSpejaren`. (2) Document fetch, which `fetch-url.ts` tries before a live page load. It is the only search a locked space may use, via `SPEJAREN_TRUSTED`. |
+| Mojeek | `src/server/lib/search-api.ts` | The only `SEARCH_API_PROVIDER`. A paid top-up, triggered by `SEARCH_API_MIN_RESULTS` or "no major engine responded", and capped by `SearchApiBudget`. |
+
+Other retrieval sources you may have meant, which are outside the web-search path:
+
+- RSS feeds (`rss.ts`), used by monitors.
+- Library vector search (`uploads_search` over resources).
+- The chat index (`chat-indexer.ts`).
+- Space and user memories.
+- The cross-source reranker (`reranker.ts`). It isn't a source, but it is the one place where results from different sources are already judged on equal terms.
+
+### 1.2 What is haphazard
+
+- **Three merge rules for three providers.**
+  - SearXNG: dedup by domain, then slice.
+  - Mojeek: appended, or placed first ("api-first") depending on why it fired.
+  - spejaren: interleaved into its own reserved slots, exempt from domain dedup.
+  - Each rule is sensible on its own, but they don't compose. A fourth provider would need a fourth rule.
+- **Trust and cost are hard-wired.** `SPEJAREN_TRUSTED` is a provider-specific flag. The budget only applies to "the" keyed API.
+- **Config lives only in env.** `search-api.ts` reads its env at module load, which the other modules deliberately avoid for import-order reasons.
+- **Touch points are scattered.** A new provider means editing `searxng.ts`, `chat.ts`, `chat-executor.ts`, `researcher.ts` and possibly `fetch-url.ts`.
+- **"Major engine" is a binary.** It's a crude stand-in for "how much do I trust this engine's results".
+
+### 1.3 Proposed design
+
+**Provider interface.** One file per provider under `src/server/lib/search/providers/`:
+
+```ts
+interface SearchProvider {
+  id: string                       // 'searxng' | 'spejaren' | 'mojeek' | 'brave' | …
+  label: string
+  kind: 'meta' | 'api' | 'index'
+  capabilities: {
+    categories?: Record<string, string | null>  // UI category → provider filter; null = skip
+    siteOperator?: boolean
+    fetchDocument?: (url: string) => Promise<string | null>   // spejaren today
+  }
+  isConfigured(): boolean
+  search(q: string, opts: { count: number; categories?: string }): Promise<{
+    results: Array<SearchResult & { rank: number; engine?: string }>
+    errors: EngineError[]
+  }>
+}
+```
+
+**Policy, separate from code.** Stored as a JSON blob in `app_settings` and read through the existing `getAppSetting`, so the admin panel can edit it:
+
+```jsonc
+{
+  "searxng":  { "enabled": true,  "role": "primary",    "weight": 1.0,
+                "engineWeights": { "duckduckgo": 1.0, "brave": 1.0, "marginalia": 0.4 } },
+  "spejaren": { "enabled": true,  "role": "supplement", "weight": 0.8, "minSlots": 4,
+                "trustedForLocked": true },
+  "mojeek":   { "enabled": true,  "role": "fallback",   "weight": 1.0, "budgetPerRequest": 3,
+                "keyEnv": "MOJEEK_API_KEY",
+                "fallbackWhen": { "minResults": 3, "noEngineAboveWeight": 0.9 } }
+}
+```
+
+- `role` decides *when* a provider runs. Primary and supplement providers run in parallel. A fallback runs only when its `fallbackWhen` conditions hold and budget remains, which generalises `topUpFromSearchApi`.
+- `engineWeights` replaces `SEARCH_MAJOR_ENGINES`. A "major" engine is simply one with a high weight, so the rule becomes "no engine at or above weight X contributed".
+- `minSlots` generalises spejaren's reserved slots, so any niche provider can have guaranteed visibility.
+- **Secrets stay in env.** The policy names the env var (`keyEnv`). The admin UI shows only "configured / missing", never the key itself.
+
+**Fusion: weighted Reciprocal Rank Fusion (RRF).**
+
+```
+score(page) = Σ over providers p that returned it:  w_p · w_engine / (k + rank_p)      (k ≈ 60)
+```
+
+- Keyed by the existing `pageKey()`, so the same page from two providers merges. Agreement between providers then lifts a result, which today's merges ignore.
+- RRF uses ranks only, so it is robust to providers whose scores aren't comparable, which none of ours are.
+- Pipeline:
+  1. Run providers in parallel.
+  2. Fuse with RRF.
+  3. Apply `minSlots` quotas.
+  4. Dedup by domain, except for `site:` queries (`isSiteScoped`) and for providers flagged as already capping hits per site.
+  5. Rerank with the existing reranker.
+  6. Slice to `count`.
+- For merged duplicates, keep the snippet from the provider with the most query-specific passage (spejaren today).
+
+**Security invariant.** `trustedSearchMulti` becomes "providers with `trustedForLocked`". This is now admin-editable, so:
+
+- The admin UI should warn that the flag means "this provider sees locked-space queries".
+- A registry test should assert that untrusted providers never run for locked chats.
+- `researcher-locked.test.ts` must stay green.
+
+**Telemetry.** Per provider and per SearXNG engine: latency, error rate, results returned, results that survived reranking, and results *cited* in the answer (citations are already parsed). Shown in the admin panel, these numbers are what you would tune weights with. Later they could drive weights automatically, but start with manual tuning.
+
+**Candidate new providers.**
+
+- General web:
+  - Brave Search API. Has a free tier and its own independent index.
+  - Kagi. Paid, high quality.
+  - Marginalia API. Small web, similar in spirit to spejaren.
+- Reference: Wikipedia/Wikidata REST. Free and good for entity questions.
+- Science: OpenAlex, arXiv, Crossref. These map naturally onto the `science` category.
+- Possibly the user's own library as a fused source. It's left out of this plan for now, because it already has its own tool (`uploads_search`) with different citation semantics.
+
+### 1.4 Phases
+
+> **Status (2026-10-01):** phases 1–3 implemented in `src/server/lib/search/` (providers, `policy.ts`, `fusion.ts`, `telemetry.ts`) and the **Admin → Search** tab. Deviations from the design above: API key env-var names are fixed per provider (no admin-editable `keyEnv` — it could point a provider at any env var, e.g. `JWT_SECRET`); the "cited" counter is not implemented (telemetry counts hits kept after fusion instead).
+
+1. **Refactor behind the interface, with no behaviour change.**
+   - Wrap SearXNG, spejaren and Mojeek as providers, with the current merge rules expressed as policy.
+   - `searxng.test.ts` and `spejaren.test.ts` must pass unchanged.
+2. **RRF fusion behind a setting.** Compare it with the current merge on real queries (log both orderings) before switching the default.
+3. **Admin UI panel.** Enable/disable providers, set weights, roles and budgets, see telemetry and configured-key status.
+4. **New providers**, one file each.
+
+### 1.5 Pros, cons, recommendation
+
+- Pros:
+  - A new provider is a single file plus a policy entry.
+  - One place to reason about trust, cost and merging.
+  - Can be tuned at runtime without a restart.
+  - Weighting becomes explicit and measurable.
+- Cons:
+  - With three providers, phase 1 is mostly refactoring cost for little visible gain.
+  - RRF could reduce spejaren's visibility unless `minSlots` is set.
+  - Admin-editable trust and budget become security- and cost-sensitive settings.
+  - The env-based config has to keep working as a fallback for existing deployments.
+- **Recommendation:** do phases 1–2 now, since they pay off as soon as you add a fourth provider. Do phase 3 once more than one person tunes the deployment. Only add providers you'll actually use. Brave and OpenAlex are the most useful additions, because they cover gaps (an independent index, and science).
+
+### 1.6 Keyed API options and limits (researched 2026-10-02)
+
+| API | Price | Free allowance | Notes |
+|---|---|---|---|
+| Mojeek | £2 / 1k (as reported by the user, 2026-10; web sources said £1) — prepaid account | — | Integrated (fallback). Stops answering when the balance runs out — the failure shows under Admin → Search. Independent index. |
+| Brave Search API | $5 / 1k | $5 credit/month (~1k queries) | Free tier removed 2026-02-12; card required, **no spending cap**. |
+| Kagi Search API | sources conflict ($2.50 vs $15–25 / 1k) | none | Expensive for this use. |
+| Staan (Qwant/Ecosia, EU index) | €2 / 1k web, €4 / 1k "for AI" | 1k/month | Site doesn't say whether individuals can sign up (reported corporate-only for now). Supported by Open WebUI. Good long-term candidate. |
+| Marginalia | free non-commercial key (CC-BY-NC-SA) or paid | key via email | `api2.marginalia-search.com/search`, `API-Key` header. |
+| Ceramic | $0.25 / 1k ($0.20 on Pro, $99/month) | — | Launched Q2 2026. Own index of ~40B pages, **English only**, **lexical** (keyword match, no synonyms or semantics), ~50 ms claimed, 20 QPS. Plan in §1.7. |
+
+- **Marginalia stays in SearXNG** for now: no code, its SearXNG engine uses the API (not scraped, not blocked), and it can be weighted (`marginalia=0.4`). A direct provider would add its own role/reserved slots/telemetry; revisit when spejaren runs, since both fill "small web" slots.
+- **Wikipedia, OpenAlex, arXiv, Crossref** — use SearXNG's engines (official free APIs, not blocked). Wikipedia reached the model only after infoboxes were mapped to results; also consider `display_type: ["infobox", "list"]` in SearXNG's settings. The science engines live in the `science` category — keep them there.
+- **Keyed API first, SearXNG as backup** (suggested config, no code): Mojeek primary with a monthly quota, SearXNG primary at weight 0.8 with `bing news=0.5, marginalia=0.4, wikipedia=1.2`, merging = rank fusion. Legacy merging orders primaries by registry position (SearXNG first), so it would slice Mojeek away — use RRF. When Mojeek's quota runs out SearXNG answers alone.
+- **Limits implemented:** monthly quota per provider (`search_usage` table, UTC months) and web searches per question, per kind (`maxQueries`: balanced, thorough, image, monitor) — the model is told its remaining budget, and the raw-query safety net is skipped when the limit is tight. Not implemented: daily quotas, per-user limits.
+
+### 1.7 Ceramic as a primary alongside spejaren (planned 2026-10-05, on hold since 2026-10-12)
+
+**Why.** spejaren is small, curated and multilingual. It needs a broad web backstop for queries it doesn't cover, and that backstop belongs here, in its upstream user, not in spejaren itself.
+
+**Why a primary rather than a fallback.** Ceramic runs on every query and is fused with spejaren.
+- A fallback against spejaren would rarely fire: spejaren's vector search almost always returns *something*, so "fewer than N results" seldom holds.
+- Also, today a primary that *fails* rules out the fallback (`primaries.some(r => !r.outcome.failed)` in `search/index.ts`), which defeats a backup for an outage.
+- At $0.25/1k a personal deployment costs cents a month, and `monthlyQuota` caps it.
+
+**API** (docs.ceramic.ai/api-reference/search.md):
+- `POST https://api.ceramic.ai/search`, `Authorization: Bearer <key>`, body `{ query, maxResults (1–20, default 10), maxDescriptionLength (1000–8000, default 3000) }`.
+- The query must be 1–50 words, and keywords work better than questions.
+- Response: `{ requestId, result: { results: [{ title, url, description }], totalResults, searchMetadata } }`.
+- The 429 and error body formats are undocumented, so treat any non-2xx response as failed and log the status.
+
+**Changes:**
+1. **New `search/providers/ceramic.ts`**, modelled on `mojeek.ts`:
+   - Reads `CERAMIC_API_KEY` per call. The name is fixed, per the policy rule.
+   - Returns `emptyOutcome()` for categories other than ''/general, mirroring `spejarenFilter`'s skip.
+   - Truncates the query to 50 words, sets `maxResults = min(count, 20)` and `maxDescriptionLength = 1000` (the minimum, to keep context small), and uses the `SEARCH_TIMEOUT_MS()` timeout.
+   - Maps `description` → `content`, and returns `emptyOutcome(true, reason)` on HTTP or network errors.
+   - `{ id: 'ceramic', label: 'Ceramic API', kind: 'api', envVars: ['CERAMIC_API_KEY'] }`, with no `fetchDocument`.
+2. **`search/index.ts`:** add it to `PROVIDERS` after `spejarenProvider`.
+3. **`search/policy.ts` `envPolicy()`:** add `ceramic: { ...PROVIDER_DEFAULTS, role: 'primary' }`. It is inert until a key is set. `trustedForLocked` stays false, since queries leave the box.
+4. **`docker/env.template` and the README provider list:** add `CERAMIC_API_KEY` (English only, lexical, paid per query).
+5. **New `search/ceramic.test.ts`**, following the `spejaren.test.ts` fetch-mock pattern:
+   - The response maps to results.
+   - The 50-word cap is applied.
+   - Non-general categories are skipped.
+   - HTTP 429/500 gives `failed: true`.
+   - The provider is unconfigured without a key.
+
+**Admin settings (no code):**
+- spejaren → **primary** (today it's a supplement with `minSlots`).
+- Fusion → **rrf**, so the two rankings are fused rather than sliced by registry order.
+- Optionally, Ceramic's `weight` below spejaren's and a `monthlyQuota` (e.g. 20000 ≈ $5/month).
+
+**Caveats:**
+- English only: Swedish queries get poor or off-language hits. RRF weighting limits the damage, but nothing filters them out.
+- Speed mode passes the raw user message through (`reformulateSpeed`), which is not keywords. Balanced/thorough already ask for keywords (`reformulate.ts`).
+- Queries go to a third party. Locked spaces are excluded by `trustedForLocked: false`.
+- Its quality on our queries is untested. Compare it with Mojeek using the admin telemetry (calls, kept).
+
+**Verification:**
+- `bun test src/server/lib/search`, plus lint and typecheck.
+- With a real key: one English and one Swedish question in balanced mode. Check the `[ceramic]` log lines, the telemetry and the quota counter.
+
+---
+
+## 2. Zettelkasten-style organisation
+
+> **Status (2026-10-07): steps 1–2 implemented, now in evaluation.** See [§2.7](#27-implementation-status-and-pickup-notes)
+> for what exists, the decisions taken, and where to pick up.
+
+Constraints given: built **natively** in Queriocity (Obsidian is inspiration, not a dependency), **multi-user**, and AI, search, modes, spaces and monitors must all keep working.
+
+### 2.1 Starting point
+
+Queriocity is closer to this than it might seem:
+
+- Notes are already first-class: `uploaded_files` rows with `kind='note'`. Each has a markdown `body` and embeddings, and is chunked and searchable by the model.
+- Each resource has LLM-generated `summary` and `topics`, and topic chips already cut across spaces.
+- Provenance exists: `derivedFrom` for transforms, and citations carried over by "save answer as note".
+- Grouping exists, through spaces and collections (`space_files`).
+
+**What's missing:**
+
+- Note-to-note links, and backlinks.
+- User-editable tags.
+- Any visualisation of relationships.
+- A layout where a note, a chat and its context can sit side by side.
+
+**Tension to resolve first.** The README states deliberately: *"no folder concept and no second taxonomy"*. Spaces, collections and topics already overlap. Adding tags, maps-of-content and graph clusters on top risks five ways to group the same thing. Every option below should either replace or unify an existing concept, not add one beside it.
+
+### 2.2 Options
+
+#### A. Linked notes (foundation)
+
+- `[[Note title]]` wikilinks in note bodies, parsed on save into a new table: `resource_links(user_id, src_id, dst_id, kind)`, where `kind` is `wikilink | derived | cites | suggested`.
+- Backfill: `derivedFrom` becomes `derived` edges, and notes made from answers get `cites` edges to their source URLs.
+- UI:
+  - `[[` autocomplete in `NoteEditor`.
+  - Clickable links in the preview.
+  - A **Backlinks** section in `ResourceDetail`.
+  - A link to a title that doesn't exist yet offers to create that note.
+- AI: in retrieval, a retrieved note can pull in its directly linked notes, a cheap form of graph-augmented RAG.
+- Pros: small, low-risk, no change to the UI layout. It's the foundation every other option needs.
+- Cons: no visual payoff on its own. Renaming must rewrite links, or links must point at ids with titles only for display.
+
+#### B. Knowledge graph and graph view
+
+- Nodes: notes, files, ingested URLs, external web sources, chats, spaces/collections, monitors, memories.
+- Edges: those from A, plus chat→cited source, chat→space, monitor run→sources, memory→sources (`space_memories.sources` already exists), and resource→space.
+- Views:
+  - A **local graph** (1–2 hops) in `ResourceDetail` and the chat sidebar.
+  - A **global graph** page, with filters by space, collection, tag, node type and time.
+- Library options:
+  - sigma.js + graphology: WebGL, handles thousands of nodes, and graphology adds community detection.
+  - react-force-graph: simpler, fine for hundreds of nodes.
+- Pros: makes visible what the AI features already know, e.g. which sources keep coming back across chats and which notes connect two spaces.
+- Cons:
+  - Global graphs turn into a hairball without good filters. Obsidian users often admit the global graph is more pretty than useful, while the local graph is the useful part.
+  - Extracting edges from chats and memories is new work.
+  - Rendering performance on mobile/PWA.
+
+#### C. AI-assisted linking (the differentiator)
+
+- **Related notes** come from the existing embeddings (nearest neighbours of a note's chunks). There's no new model, just a query.
+- **Suggested links**: the small model proposes `[[links]]` while a note is being written or saved. They are stored as `suggested` edges, and the user accepts or dismisses them. They are never auto-committed.
+- **Split into zettels**: turn a long answer or document into atomic notes, each one idea with links between them and back to the source. This is the classic Zettelkasten step that is tedious by hand.
+- **Topic map**: cluster embeddings to show emerging topics and "orphan" notes with no links.
+- **Ask your Zettelkasten**: a mode or space setting where the researcher prefers the user's own linked notes before the web.
+- Pros: reuses vectors, the small model and the reranker that already exist. Obsidian needs third-party plugins for any of this. It fits Queriocity's identity as an *AI research* tool.
+- Cons:
+  - Suggestions can be noisy.
+  - Zettelkasten practice values deliberate manual linking. Too much automation produces a pile of links nobody chose, so everything must be opt-in.
+  - Locked spaces must use only local models, consistent with the egress guard.
+
+#### D. Workspace UI revamp
+
+- Obsidian-style panes:
+  - Left: navigation (spaces, collections, tags, recent).
+  - Centre: tabs of any type (chat, note, graph, canvas, monitor).
+  - Right: a context panel (backlinks, sources, outline, local graph).
+- Chat sits beside notes. Sources and answer passages can be dragged into a note.
+- Optional **canvas** for spatial arrangement, stored in the open [JSON Canvas](https://jsoncanvas.org/) format. Obsidian uses this format, so it's interoperable.
+- Pros: the biggest gain in flexibility, and it makes the other options feel integrated rather than bolted on.
+- Cons:
+  - The largest effort: it touches `App.tsx` and every view.
+  - Risks regressing the current UX.
+  - A multi-pane layout is hard to do well on mobile/PWA.
+  - Probably only worth it after A–C show the single-view layout is the bottleneck.
+
+#### E. Tags and topics as first-class
+
+- User-editable, hierarchical `#tags` (e.g. `#ml/rag`), written inline in notes or set on any resource. LLM `topics` become *suggested* tags rather than a parallel system.
+- **Maps of content (MOC)**: ordinary notes that act as hubs. Optionally the AI can draft or update one from a tag's members.
+- **Topic pages**: everything with a tag, meaning notes, resources, chats and monitor runs.
+- Pros: an organisation axis that cuts across spaces, which the topic chips already hint at.
+- Cons: yet another grouping concept unless it is unified with the existing ones (see open questions).
+
+### 2.3 Multi-user rules (apply to all options)
+
+- Links, tags and graphs are per user. Edges never cross owners, enforced the same way as existing ownership checks (`ownership.ts`).
+- Locked-space content may appear in the owner's own graph, since nothing leaves the server. AI suggestions for it must use only local models.
+- Shared spaces, if they ever arrive, would need a decision on whose links are visible. That's out of scope for now.
+
+### 2.4 Cheap escape hatch: Obsidian-compatible export
+
+Even with the native direction, an **export as an Obsidian vault** costs little:
+
+- A zip of `.md` files with YAML frontmatter (tags, origin, created).
+- `[[wikilinks]]` intact, with spaces as folders.
+- Canvases as `.canvas` files.
+
+It guards against lock-in and lets you try Obsidian on your real data before deciding how far to go natively. Import could come later.
+
+### 2.5 Recommendation
+
+A layered path where each step ships on its own:
+
+1. **A + E-lite.** Wikilinks, backlinks, editable tags, with `topics` turned into suggestions. Add the vault export here as well.
+2. **C.** Related notes, suggested links, "split into zettels". This is where Queriocity becomes more than a note app.
+3. **B.** The local graph first, since it's the useful one. Add the global graph with filters afterwards.
+4. **D.** Only if steps 1–3 show that the single-view layout is what holds the workflow back.
+
+Reasoning:
+
+- Every step reuses existing infrastructure (embeddings, small model, reranker, resources table).
+- Nothing in steps 1–3 changes how chats, modes, spaces or monitors work.
+- The expensive, risky UI rewrite is deferred until there is evidence it is needed.
+
+### 2.6 Open questions
+
+- **Unify grouping?** *On hold (2026-10-12).* Should spaces, collections and tags/topics become one concept, e.g. "a space is a tag that also has chats, memory and a lock"? This would honour the "no second taxonomy" principle, but it means a data migration.
+- **Graph nodes:** *decided* — chats are not nodes of their own content; a chat appears only as the hub
+  that notes saved from it attach to. Notes extracted from answers are the bridge.
+- **Mobile/PWA:** *decided* — mobile is a priority; everything built works at phone width.
+- **Atomicity:** still open — nothing nudges either way yet.
+
+### 2.7 Implementation status and pickup notes
+
+*Written 2026-10-07 before an evaluation pause. Everything below is committed (up to `00ebce5`, "connections and similar content").*
+
+#### What exists
+
+**Step 1 — tags and linked notes (options A + E-lite)**
+
+- **Tags**: user-owned, hierarchical (`ml/rag`), lowercase, `/`-separated, on *every* resource (notes,
+  files, URLs). Edited in the resource detail view and the note editor (`TagEditor`). Tag filter in the
+  Resources view drills down one level at a time; `#ml` matches `#ml/rag` but not `#mlops`. A selected
+  tag can be renamed (subtree moves, merges into an existing target) or deleted. Unused tags vanish.
+- **LLM topics** are now only *suggestions* (dashed "+#tag" chips); nothing was converted. Re-summarising
+  never touches user tags.
+- **Tags have no effect on retrieval** — deliberate, keeps U-vs-S open (see below).
+- **Wikilinks**: `[[Title]]` / `[[Title|label]]` in note bodies, resolved by title case-insensitively among
+  the user's own resources, stored resolved to ids. Code spans/blocks ignored. Dangling links show
+  "Create note …". Renaming a resource rewrites `[[Old]]` in linking notes (re-indexed, not re-described).
+  Insert via a tap-list picker ("Insert link" button, or typing `[[`), chosen over an inline popup for
+  mobile.
+- **Backlinks**: detail view lists "Links to" / "Linked from".
+- **Chat of origin**: a note saved from an answer stores `origin_session_id` / `origin_message_id`
+  (plain ids, no FK, resolved and owner-checked on read; a deleted chat just hides the link). Shown as
+  "Saved from chat", opens the chat (does not scroll to the message). Notes saved before this have none
+  — backfill was offered and declined.
+- **Note rendering** matches the chat: shared element styles in `components/markdown.tsx` (Tailwind
+  `prose` was dead — the typography plugin isn't installed). Citations in notes are plain `[1]` in the
+  text, paired at render time with the note's `- **[1]** [Title](url)` source list: superscript, click
+  highlights all uses and the list line. Old-form notes (`[\[1\]](url)` everywhere) are converted at
+  startup by `simplifyNoteCitations` (idempotent, only where the list holds the same URL).
+
+**Step 2 — similar content and local graph (parts of C and B)**
+
+- **Similar content**: mean of a resource's chunk vectors (first 32 chunks) → nearest chunks among the
+  user's own → top 6 resources. No model call. **Link** appends `- [[Title]]` under a "See also" /
+  "Se även" heading (from a file: **Link from it**, into the similar note). Tags shared by ≥2 similar
+  resources are offered as one-tap hints. Since 2026-10-08: reranker scoring of the 12 nearest with a
+  relevance floor, cosine floor as fallback (both admin settings), and Admin → Similarity to calibrate.
+- **Connections (local graph)**: explicit edges only — links (solid), derived-from (dashed), chat of
+  origin (dotted; a chat is a hub joining notes saved from it). 1 or 2 hops, ≤40 nodes, static
+  `d3-force` layout drawn as SVG, tap a node to open it.
+
+**Step 3 — Explore (2026-10-09; option B's global graph plus tag navigation)**
+
+- New sidebar view **Explore** with tabs **Tags** (collapsible tree with own/subtree counts; tap →
+  Resources filtered on the subtree; rename/delete/show-in-graph per tag; "To organise": untagged
+  resources, notes without links) and **Graph** (whole-library explicit edges, filter by tag subtree /
+  space / chats on-off, coloured by top-level tag, pan + button/wheel zoom, ≤300 best-connected
+  nodes with a truncation note). Isolated resources are not graph nodes.
+- **Monitors moved** from the sidebar into a tab of **Chats** (a monitor is a recurring chat), keeping
+  four sidebar entries: Chats · Resources · Workspaces · Explore.
+- Code: `globalGraph` / `linkCounts` in `server/lib/files/graph.ts`, `GET /files/graph`, `linkCount` on
+  the resource list; client `ExploreView`, `TagTree`, `GlobalGraph`, shared `GraphCanvas` (LocalGraph
+  now uses it), `ViewTabs`, `lib/tag-tree.ts`; `ResourceFilter.show` (`noTags` | `unlinked`).
+- Not verified in a browser yet; force layout of 300 nodes runs synchronously on open (fine on a
+  desktop, watch on low-end phones).
+
+**Step 4 — AI-assisted linking, notes first, export, small items (2026-10-09)**
+
+- **Suggested links** (`server/lib/files/link-suggest.ts`): candidates = `relatedResources` (same
+  thresholds as Similar content) minus already linked and dismissed (`link_dismissals` table); the
+  small model picks and names a verbatim phrase; accept wraps the phrase as `[[Title|phrase]]`
+  (`findPhrase` skips code, links, headings) or falls back to See also. Model failure → candidates as
+  See-also suggestions. Routes `GET/POST /files/:id/link-suggestions[/accept|/dismiss]`. UI:
+  `LinkSuggestions` in a note's Links section; **Explore → Link notes** (`LinkReview`) walks a queue
+  fixed at start (unlinked notes or all), auto-skipping notes with nothing to suggest. Each note costs
+  one small-model call plus a reranker call.
+- **Notes first** (`buildNotesBlock` in `memory.ts`): `searchUploads(..., 'note')` + first chunk of
+  1-hop linked notes, labelled `[N1]…`, budget `notes_rag_budget` (admin, default 1500). Balanced /
+  Thorough skip the pre-search when the block is non-empty. Toggle in the input's sources picker,
+  remembered in localStorage. The chat-file block (`[F…]`) is still built and may repeat note text.
+- **Obsidian export** (`obsidian-export.ts`, `lib/zip.ts` — stored zip, no dependency):
+  `GET /files/export/obsidian`, button in Settings. Flat `Notes/`, `Resources/`; files as joined chunk
+  text (overlap seams removed). Not included: chats, images, original binaries.
+- **Small items:** answers list notes saved from them (`savedNotes` on `GET /history/:id`); "Saved
+  from chat" scrolls to and outlines the answer; one-off startup backfill of chat of origin by
+  matching a note's opening (200 normalised chars, unique match only; flag
+  `note_origin_backfill_done`); inline `#tags` merged into the tag field on save and rendered
+  tappable (removal from the text does not untag).
+
+**Step 5 — split, full export, notes-first dedup (2026-10-09)**
+
+- **Split into notes** (`server/lib/files/note-split.ts`, `POST /files/split`, `SplitNotesDialog`):
+  the chat model proposes 2–8 self-contained notes keeping `[n]` markers; each part gets only the
+  source lines it cites. Offered on answers and notes of ≥1500 chars. The user ticks/retitles parts;
+  from an answer an optional overview note links them, from a note the parts are "made from" it (with
+  its tags) and optionally linked from it under See also. Nothing is saved before *Save*. Limit:
+  `TRANSFORM_MAX_CHARS` (24 000) per split.
+  Later the same day: plain-text `=== Title` block format instead of JSON (LaTeX backslashes broke
+  JSON); *Try again* with a user hint; editable bodies; *merge with next* (`shared/note-split.ts`,
+  sources and tags unioned); an `OVERVIEW` block gives the overview note its own title and summary
+  from the answer itself; 1–3 proposed tags per part (existing tags offered to the model), editable.
+- **Full export** (`?full=1`, checkbox in Settings): adds `Chats/` (one markdown file per chat, turns
+  under `## You` / `## Assistant`, sources listed) and `Images/` (generated images the chats show,
+  links rewritten). Notes' `saved_from_chat` becomes a `[[wikilink]]` to the chat file. File names
+  share one namespace so links stay unambiguous. Original uploads are not stored by the app, so
+  files remain extracted text.
+- **Notes first** no longer duplicates notes: the chat library block searches non-notes only
+  (`searchUploads(..., 'file')`) when the notes block is non-empty.
+
+#### Decisions taken
+
+- Native in Queriocity (Obsidian only as inspiration); multi-user — tags, links and graph are per user and
+  never cross owners.
+- Tag field only — **no inline `#tags` in note text** (considered; deferred).
+- Chats are not content nodes (see §2.6).
+- **Grouping model U vs S: deliberately undecided.** Deciding question: *should tagging change what the
+  AI sees?* Yes → leans U (one concept); no → S (space / collection / tag). Middle path: S now, later a
+  collection defined by a tag query, possibly retiring manual collections (→ Space + Tag). Nothing built
+  so far needs undoing under either.
+
+#### Where the code is
+
+| Area | Files |
+|---|---|
+| Schema | `server/lib/db.ts` — tables `tags`, `resource_tags`, `resource_links`; columns `uploaded_files.origin_session_id`, `origin_message_id` (all auto-created) |
+| Tags | `shared/tags.ts` (normalise, `isUnder`), `server/lib/files/tags.ts` |
+| Links | `server/lib/files/links.ts` (parse, sync, dangling, relink on rename, `addUnderHeading`), `shared/wikilinks.ts`, `client/lib/wikilinks.ts` |
+| Notes | `server/lib/files/notes.ts` (`saveNote` with tags/origin/links, `renameResource`, `addSeeAlso`, `simplifyNoteCitations`) |
+| Citations | `shared/note-citations.ts`, `client/lib/note-from-answer.ts` |
+| Similar / graph | `server/lib/files/related.ts`, `server/lib/files/graph.ts` |
+| Routes | `server/routes/files.ts` — `GET/PATCH/DELETE /files/tags`, `PUT /files/:id/tags`, `GET /files/:id/related`, `GET /files/:id/graph?depth=`, `POST /files/:id/see-also` |
+| UI | `TagEditor`, `LinkPicker`, `NoteMarkdown`, `markdown.tsx`, `RelatedResources`, `LocalGraph`, plus changes in `ResourceDetail`, `ResourceFilters`, `ResourcesView`, `NoteEditor`, `MessageList`, `Modal` (topmost-only Escape) |
+| Tests | `files/tags-links.test.ts`, `files/related-graph.test.ts`, `routes/files-tags.test.ts`, `shared/note-citations.test.ts`, `client/lib/wikilinks.test.ts`, `resource-filter.test.ts` |
+
+#### Known limitations
+
+- Titles containing `[`, `]` or `|` cannot be linked exactly.
+- Notes saved before message ids reached the client on `done` have no message id unless the
+  backfill matched them; "Saved from chat" then opens the chat without scrolling.
+- A search excerpt from the middle of a long note shows `[3]` without its URL (trade-off of plain
+  citations).
+- Old notes listed library documents without a label, so their `[F1]` markers stay unlinked.
+- Similar content quality depends on the embedding model and reranker, and is blurrier for long,
+  multi-topic documents (mean vector); thresholds still need calibrating on a real corpus.
+
+#### What to evaluate
+
+- Do tags get used, and does the hierarchy help or get in the way on mobile?
+- Are "Similar content" suggestions good enough to act on, and is 6 the right number / is a cutoff needed?
+- Is the local graph informative at 1–2 hops, or mostly decoration until there are many links?
+- Do "See also" links accumulate into something useful, or into clutter at the end of notes?
+- **U vs S**: do you find yourself wanting a tag to also act as AI context (like a collection)?
+- Atomicity: do notes stay long answers, or do you start splitting them?
+
+#### Topic map (implemented 2026-10-09)
+
+*Built as planned below.* Code: `topic-cluster.ts` (NN-chain, pure), `topics.ts` (map, signals,
+naming + `topic_names` cache), `addTagToResources`, routes, `TopicMap.tsx`, `GlobalGraph` colour mode
+(`focusTopic`: null = tag, '' = topic, key = highlight), `LinkReview` `initialQueue`. ~1.4 s for 2 000
+random 768-d vectors. Not verified in a browser.
+*Graphical map (2026-10-10):* Topics tab has Map | List. Map = bubbles (`TopicBubbles`, topics
+sized by √notes, `relations` = each topic's 2 nearest centroids ≥ threshold − 0.15) → note map
+(`TopicNoteMap`, `GET /files/topics/notes`: dots coloured by topic incl. unlinked notes, 3 nearest
+"similar" per note ≥ threshold − 0.1, explicit links on top, topic names at island centroids, cap
+1 000). `GraphCanvas` gained `radiusOf`, `overlay`, `similar`/`related` edges and `weight`; colours
+moved to `lib/topic-colours.ts`. Not verified in a browser.
+
+*To check and possible tunings (topic map and graphs):*
+
+- **Check in a browser:**
+  - Bubbles, the note map and the Map/List toggle at phone width.
+  - Tapping bubbles and dots, the zoom buttons, and four action buttons wrapping on a topic card.
+  - How long the all-notes map takes with many notes. The layout is synchronous, so up to 1 000 dots may freeze a phone for a second or two.
+- **Island separation on the note map** (constants in `topics.ts`):
+  - `SIMILAR_PER_NOTE` (3) and `SIMILAR_MARGIN` (0.1 below the threshold).
+  - Fewer or stricter lines give cleaner islands but more stray dots. More or looser lines give one connected blob.
+  - Another option: mutual nearest neighbours only.
+- **Topic relations on the bubbles:** `RELATIONS_PER_TOPIC` (2) and `RELATION_MARGIN` (0.15). The line width range is `RELATION_RANGE` (0.3) in `TopicBubbles.tsx`.
+- **Clustering threshold:**
+  - The 0.6 default (`topic_min_similarity`) depends on the embedding model. Calibrate it with Admin → Similarity. Per view, the Coarser/Finer step is 0.05 (`STEP` in `TopicMap.tsx`).
+  - Consider a per-user remembered granularity.
+- **`MIN_TOPIC_SIZE`** (3): 2 would show more small topics. Consider showing "almost topics" (pairs) separately.
+- **Duplicate threshold** `DUPLICATE_SIMILARITY` (0.95): check against real near-duplicates. Fake-embedding tests only cover identical text.
+- **Caps:**
+  - `MAX_TOPIC_RESOURCES` (2 500): clustering is O(n²) memory and time, about 1.4 s at 2 000. Above that, sample or use approximate kNN.
+  - `MAX_MAP_NOTES` (1 000): consider running the layout in a Web Worker, or progressively, instead of capping lower.
+- **Force layout** (`GraphCanvas.layout`):
+  - Charge −220, link distance 50 + radii, collide radius + 20, 300 ticks, scale capped at 1.5×.
+  - Large maps may want weaker charge or more ticks. Small ones may look sparse on big screens; consider lifting the 1.5× cap.
+- **Labels:** `LABEL_AREA_PER_NODE` (12 000 px²) in the global graph and note map. Topic names on the note map can overlap when islands are close; consider collision-avoiding placement.
+- **Naming:**
+  - Model-only names. A failed name falls back to the first title and is retried on reload.
+  - Consider renaming a topic by hand (store in `topic_names`). Old cache rows are never pruned; prune those whose key has not been seen for N days.
+- **Long multi-topic notes** blur the mean vector (first 32 chunks). Per-chunk assignment, or suggesting a split, could help.
+- **Colour consistency:** topic colours follow size order, so they change when topics change. Stable colours, for example by hashing the topic key, would keep a topic's colour across sessions.
+
+Groups notes by content — no tags or links needed — as a fourth Explore tab, **Topics**, plus a
+**Colour by: tag / topic** toggle in the Graph tab.
+
+- **Scope:** notes by default; a toggle adds files and pages.
+- **Vectors:** `resourceVector` (mean of chunk vectors, as Similar content). No new model calls.
+- **Clustering:** agglomerative, average linkage, cosine; stop at a threshold (admin
+  `topic_min_similarity`, calibrate via Admin → Similarity); clusters < 3 → "not in any topic".
+  Deterministic. *Coarser / Finer* step the threshold per view. Fine to ~2–3k notes; cap beyond.
+- **Naming:** small model per cluster (≤10 titles + summaries) → 2–4 word name + one suggested
+  tag preferring existing ones. Fetched one cluster at a time after the list renders; cached per
+  user in `topic_names` keyed by a hash of membership.
+- **Card signals:** tag coverage (most common tag and share), spread across unrelated tags,
+  unlinked count, near-duplicate pairs (very high cosine).
+- **Actions (all four):** *Tag all as…* (editable suggestion; `POST /files/tags/bulk`, add-only);
+  *Create overview note* (hub linking members, titled with the topic name); *Link these notes*
+  (`LinkReview` with a given starting queue); *Show in graph* (colour by topic).
+- **Files:** `server/lib/files/topics.ts`; routes `GET /files/topics?threshold=&scope=`,
+  `POST /files/topics/name`, `POST /files/tags/bulk`; `topic_names` table; client `TopicMap.tsx`,
+  `LinkReview` queue prop, `GlobalGraph` colour mode; i18n, README, guide.
+- **Tests:** clustering on fixed vectors (groups, small clusters dropped, threshold effect,
+  determinism); signals; naming cache key + model-failure fallback; bulk tag is add-only and
+  owner-scoped; routes never mix users.
+- **Limits:** long multi-topic notes blur their mean vector; topics shift as notes are added
+  (nothing stored but names).
+
+#### Possible next steps (none started)
+
+- **"Attach tag as context" or tag-query collections** — this is the U-vs-S decision in practice.
+- **Graph-augmented retrieval everywhere**: today only Notes first pulls in linked notes; ordinary
+  library/space retrieval could add the opening of notes linked to a hit as well.
+- **Notes first in spaces**: the space's own file RAG can still repeat a note the notes block holds
+  (only the non-space chat library block is de-duplicated).
+- **Link suggestions for files and pages** (now notes only), and opening a note from the Link notes
+  queue without losing the queue position.
+- **Inline `#tag` removal**: deleting a tag from the text leaves it on the note (by design); could
+  offer to remove it from the field too.
+- **Split**: re-split or merge notes; split texts above `TRANSFORM_MAX_CHARS` in passes.
+- **Export**: import a vault back; keep original upload files (the app stores only their text).
+- **Future, not planned now:** option D, the workspace UI revamp (panes, tabs, canvas) — not needed
+  while the single-view layout holds up (decided 2026-10-09).
+
+---
+
+## 3. Long chats: context visibility and pinning
+
+**Status (2026-10-07):** implemented: context meter, cut-off dividers (lost / summarised, with the summary viewable), and per-message pinning (attachments auto-pinned). See README "Long chats: context and pinning".
+
+- **How it works:**
+  - The client sends `pinned` per message.
+  - The route turns pins into indices and strips the flag before the model sees the messages.
+  - `splitForTrim` (`lib/trim-messages.ts`) drops the oldest *unpinned* messages. If the pins alone overflow, it shortens them, keeping at least 1000 chars of each.
+  - Each turn emits one SSE `context` event (`ContextReport`, `src/shared/context.ts`), with indices into the request's messages.
+  - Pins are persisted in `messages.pinned`, toggled via `PATCH /history/:id/messages/:mid`.
+  - The `done` event now carries `userMessageId`/`assistantMessageId`, so a fresh message can be pinned without reloading.
+- **Known limitations:**
+  - The latest report is stored in `chat_sessions.context_report` and restored on reopen. A cached answer leaves the previous report in place, and ephemeral chats store nothing.
+  - Divider counts use the current pins, not those at report time.
+  - Monitors (`chat-executor.ts`) don't report or pin.
+- **1c, incrementally persisted summary: implemented (2026-10-09).**
+  - Stored in `chat_sessions.history_summary` (`lib/history-summary.ts`) as `HistorySummary { summary, hashes, lost }`, one hash per trimmed message.
+  - Each turn `compressMessages` (`updateSummary`) does one of three things:
+    - **Reuse it** when the trimmed range is unchanged, or shrank because the budget varies per turn. No LLM call.
+    - **Extend it** by folding only the newly trimmed messages into the summary, a small-model window at a time.
+    - **Rebuild it**, as before, when a hash differs (a deleted turn, a pin or unpin) or the new range exceeds the chunk cap.
+  - No explicit invalidation is needed: the hashes catch every change.
+  - Limitations:
+    - A rebuild over a huge range still loses the oldest part (`lost`), and that stays lost on later extensions.
+    - Regenerate never touches the trimmed range, so it needs nothing.
+    - Only the researcher path (Balanced and Thorough) compresses; Flash and image only trim.
+- **Too-large attachments (2026-10-09):** `/files/extract` reports `truncated`/`totalChars`; the
+  attachment chip says how much was cut and offers **Add to library instead** (uploads the file, tags
+  it to the chat's space, and drops the attachment). Not offered in locked spaces — the library is
+  reachable from every chat. Still open: offering the same when a *pinned* attachment has to be
+  shortened by trimming (the meter only says so), and the library route needs Chat RAG on (or the
+  space tag) to be found.
+- **Turn deletion (2026-10-09):**
+  - The bin icon in a question deletes it and its answer (`DELETE /history/:id/messages`). It also removes the turn's chat-RAG chunks and images and clears the stored report. Extracted memories stay.
+  - Fixed alongside it: a run stopped before any text is no longer stored (`finishTurn` `aborted`). Previously it was saved with the "empty response" notice.
+- **Decision (2026-10-09): pinning stays per message, not per turn.**
+  - **Reason:**
+    - The message worth keeping is usually one side of a turn, typically the document.
+    - Pinning the whole turn would also keep the first answer, often a long summary of that same document, which costs budget for nothing.
+    - Deletion is turn-based because it changes the visible chat. Pinning only changes the model's view.
+  - **Consequence (pre-existing):** `splitForTrim` drops messages one at a time and never pairs them, so the model's view can have gaps.
+    - Pins can leave two same-role messages in a row, e.g. `[user: doc+Q1] [user: Q7] [assistant: A7]`.
+    - Without pins, dropping `q0` and keeping `a1` makes the history start with an answer.
+  - **Risks if it turns up:**
+    - **Semantic:** small local models may answer the old, unanswered Q1 again.
+    - **Technical:** strict llama.cpp chat templates (Gemma, older Mistral) reject non-alternating roles with "Conversation roles must alternate". Most OpenAI-compatible servers accept it.
+  - **Fix if it turns up (not implemented):** add a post-trim step in `splitForTrim`'s output. Where messages were dropped between two kept ones, either
+    - merge consecutive same-role messages, joined by a separator, or
+    - prefix the next kept message with a short note such as `[earlier messages omitted]`.
+
+    Also drop or merge a leading assistant message.
+    - Constraints:
+      - Never touch tool-call/tool-result pairs.
+      - Keep `ContextReport` indices meaningful, since the report refers to the request's messages, not the merged list.
+      - Apply it in both `trimMessages` and `compressMessages`.
+    - Tests: a pinned Q1 with a dropped A1 yields alternating roles. A tool exchange is left untouched.
+
+---
+
+## 4. Small fixes waiting for a deploy
+
+- **Stale code after an update (noted 2026-10-10, implemented 2026-10-12).**
+  - **Symptom:** the Guide shows "Loading…" forever on a page opened before a redeploy. A force-reload fixes it.
+  - **Cause:**
+    - The guide is a lazily loaded chunk with a content hash in its name. The old page requests the old hash, which no longer exists.
+    - `GuideView.tsx` swallows the failed `import()` (`.catch(() => {})`), so the panel never leaves its loading state.
+  - **Fix (written once and reverted, to avoid a redeploy):**
+    - `GuideView.tsx`: set `failed` in the `catch`. Render "The guide could not be loaded — most likely the app was updated since this page was opened" with a **Reload the page** button.
+    - `main.tsx`: add `window.addEventListener('vite:preloadError', …)` to reload once per session, with a `sessionStorage` flag so a genuinely missing file cannot loop.
+    - i18n en/sv: `guide.loadFailed`, `guide.reload`.
+  - **Also check** other lazy imports for the same swallowed-error pattern.
+
+### Themes (Dark / Light / E-ink) — added 2026-10-11, checked OK by the user 2026-10-12
+- Implemented by remapping Tailwind colour variables in `index.css` per `html[data-theme]`; components untouched apart from `text-white` on grey → `text-gray-50`.
+- Not yet checked in a browser or on the Boox. Walk every view in Light and E-ink; look for washed-out tints, invisible selected states, white-on-light text.
+- PWA manifest `theme_color`/`background_color` stay dark (baked at build); the installed-app splash is dark whatever the theme.
+- E-ink keeps colour only where it carries meaning (`--viz-*`/`--mode-*` in index.css): graph topics and node kinds, mode badges, red/amber error/warning text. Saturated hues at spread lightness — tints on a Kaleido colour panel, distinct greys on mono. Only 5 topic colours there; 6–8 share "other". Check on both panel types.
+- Solid accent fills get forced white text in Light/E-ink (`[class~="bg-*-500..700"]` rule); fixed black-on-black buttons. Watch for a fill whose child must not be white.
+- Theme applies on Save (like font size), no live preview.
+- Boox test (2026-10-12): greys lighter than about `#e0e0e0` render as white, so the E-ink surface greys start at `#dcdcdc`. Answers are plain white and questions black on white with a 2px frame; both confirmed OK on the device.
+
+## 5. Maintainability audit and cloud LLMs (analysed 2026-10-12)
+
+### 5.1 Audit
+
+**Search providers: good.**
+- Every provider implements the `SearchProvider` interface (`search/types.ts`) and is registered in `PROVIDERS` (`search/index.ts`).
+- The rest is already shared: the policy defaults (`policy.ts`), the monthly quotas (`usage.ts`), telemetry and fusion.
+- Adding an engine means one file, one registry entry and one policy default. Nothing outside `search/` changes.
+- This is the model to copy for LLMs.
+
+**LLM layer: fine for one endpoint, weak for several.**
+- What works: one factory (`llm.ts`) with OpenAI-compatible `.chat()`. Each role (chat, small, thinking, embed) has its own env set, and providers are memoised.
+- Model choice is global. `getChatModel()` is called deep inside `writer.ts`, `answer.ts` and `chat-executor.ts`, about 19 call sites in total. A request cannot carry its own model.
+  - `runResearcher({ model })` already takes the model as a parameter. That is the pattern to extend.
+- Config is re-derived in five places, each with its own copy of the defaults (`'llama3.2'`, `localhost:11434/api`):
+  - `index.ts:136-166` (startup log)
+  - `admin.ts:273` (models-test)
+  - `reformulate.ts:113`
+  - `embeddings.ts:5`
+  - `space-lock.ts:114`
+- `CONTEXT_TOKEN_LIMIT` is parsed in six places:
+  - `chat.ts` ×3
+  - `writer.ts:81`
+  - `researcher.ts:325`
+  - `config-check.ts`
+  It is really a property of the model, and it will differ from one cloud model to another.
+- Token usage is never recorded. It is only logged, in `researcher.ts:531-535`.
+
+**Chat pipeline: the main debt.**
+- The `POST /chat` handler is about 790 lines (`chat.ts:249-1040`) with about 20 nested closures. Flash, image, balanced and thorough are all inline branches.
+- `chat-executor.ts` re-implements flash, balanced and thorough for monitors. That leaves two copies that drift apart.
+- Any per-request concern, such as model, quota or usage, has to be threaded through both copies.
+
+**Other.**
+- These files are large but cohesive: `memory.ts` (1358 lines), `App.tsx` (1632) and `api.ts` (1325). Lower priority.
+
+**User settings.** Settings are a JSON blob that the user can PATCH (`users.ts` `settingsSchema`). Admin-granted entitlements must not live there, or users could grant them to themselves.
+
+### 5.2 Cloud LLMs: what already works
+- Basic connectivity: OpenRouter and Cortecs both speak OpenAI Chat Completions. Setting `CHAT_BASE_URL`, `CHAT_API_KEY` and `CHAT_MODEL` already works.
+- What that gives you is *all or nothing*: one global endpoint for every user and every query.
+- `space-lock.ts remoteModelEndpoints()` already warns that locked spaces are not isolated when the endpoint is remote.
+- Reasoning output: checked 2026-10-12, see §5.8. A separate reasoning field is dropped by our provider (no leak, nothing shown); `<think>` in content is handled as today.
+- Embeddings should stay local. Switching would mean re-embedding everything, and it would send every document out.
+
+### 5.3 What is new for selective cloud use
+1. **Model registry.** Same shape as `SearchProvider`. Each `ModelProfile` has:
+   - `id`, `label`
+   - the base URL, and the env var that holds the key
+   - the model name and `contextTokens`
+   - a `remote` flag
+   - prices in/out per Mtok (optional)
+   - `supportsTools` and `reasoning`
+
+   The keys stay in env, the same rule the search providers follow. One `describeModels()` replaces the five copies of the defaults.
+2. **Per-request resolution.**
+   - The chat request gets an optional `modelId`. The server checks it against the user's entitlements and resolves a `ModelSet {chat, thinking}`.
+   - That set is passed down instead of calling `getChatModel()`.
+   - The trimming budget comes from `profile.contextTokens`.
+   - Helpers stay local (§5.6).
+3. **Entitlements (admin, per user).** Stored in a new `users.entitlements` JSON column, or a separate table. It is never part of the user-editable settings. It holds:
+   - `cloudModels: boolean`
+   - `modelSelect: boolean`
+   - `monthlyBudget`
+   - an optional allowed-model list
+
+   Managed from the AdminPanel users list, through a new `PATCH /admin/users/:id/entitlements`.
+4. **Usage and quota.**
+   - Record `usage` from the AI SDK `onFinish` (input/output tokens) per user, model and month in an `llm_usage` table. This mirrors `search_usage`.
+   - Pre-check the remaining quota before a request. One run can overshoot by its own size, bounded by `maxOutputTokens`.
+5. **UX.** A model or "cloud" picker next to the focus-mode chip in ChatInput, shown only when the user is entitled. It shows the remaining quota.
+6. **Guards.**
+   - Locked spaces: always local, because the point of a lock is that the document never leaves.
+   - Monitors: local only at first.
+   - Image mode is unaffected.
+
+### 5.4 Trade-offs
+
+| Decision | Options | Notes |
+|---|---|---|
+| Quota unit | requests / tokens / cost | Requests: simple, but a thorough run costs about 10× a flash one. Tokens: accurate, but the price differs per model. Cost: what the user cares about, but needs a price table; OpenRouter returns real cost in `usage`. |
+| Hard ceiling | app-side only / plus a provider key limit | OpenRouter keys can carry a credit limit, which makes a cheap backstop against app bugs. |
+| What goes to the cloud | main model only / everything | Main model only: the cost and privacy surface is the answer step, and helpers (titles, reformulate, memory extraction) stay free and local. Note that the main model still sees retrieved files and memories. |
+| Selection scope | per message / per chat (sticky) / per template | Per message is the most explicit about cost. Sticky is less clicking. Templates already pin a focus mode. |
+| Quota exhausted | refuse / fall back to local with a notice | A fallback keeps the chat working; refusing makes the cost visible. |
+| Catalogue | env only / admin UI over env-defined endpoints | The admin UI is nicer, but adds a settings schema. Env only matches the current LLM config. |
+
+### 5.5 Prerequisite refactors (independent value, before the feature)
+1. A single model-config module: `describeModels()` and a per-model context limit. This removes the duplicate defaults.
+2. Pass the model into `writer.ts`, `answer.ts` and `chat-executor.ts` instead of calling `getChatModel()` inside them.
+3. Split the `POST /chat` handler into per-mode runners that share a turn context, and make `chat-executor` reuse them. This is the largest refactor, and it is optional for the feature but recommended.
+
+### 5.6 Decisions (2026-10-12) and remaining questions
+- **Cloud scope: main and thinking models.** Helpers and embeddings stay local. Reasoning tokens are billed, so the `reasoning` parts must be counted.
+- **Quota unit: cost.** Each profile needs a price, or the cost the provider reports (OpenRouter `usage.cost`). Cortecs reports tokens only, no cost (checked 2026-10-12, §5.8), so the price table is used for both providers in v1.
+- **Selection: per message** at first; since 2026-10-14 a pick lasts for the chat it was made in (item 15).
+- **Exhausted quota:** fall back to the local model and show a notice in the chat.
+- **Catalogue: admin UI.**
+  - Providers and model profiles are stored in the DB (a table, or `app_settings` JSON) and edited in AdminPanel.
+  - API keys stay in env. A provider names its key's env var, matching the `SearchProvider.envVars` rule.
+- **Monitors: local only for now.**
+- **Caps: a global monthly cap per provider, on top of the per-user budgets.**
+- **Currency: configurable per provider.**
+  - Example: OpenRouter in USD, because it reports cost in USD; Cortecs in EUR.
+  - A provider's global cap is set in that provider's currency.
+  - Per-user budgets are per provider, each in that provider's currency (decided 2026-10-12).
+- **Order: the §5.5 prerequisite refactors go first, as separate PRs.**
+- **Model tags: each catalogue entry is tagged `chat`, `thinking` or `both`.** The picker offers the entries tagged for the role in question, so a cheap model can answer while a reasoning model does the thinking (decided 2026-10-12).
+- **Flash follows the cloud pick:** a cloud chat model the user picks also answers in Flash mode (decided 2026-10-12).
+
+
+### 5.7 Refactor 3 plan: split `POST /chat` into per-mode runners (planned 2026-10-12)
+
+**Problem.** `chat.ts:249-1033` is one ~785-line handler with ~20 closures. `chat-executor.ts` re-implements flash/balanced/thorough for monitors and has already drifted (no dedup/rerank before the writer, sources saved without snippets, no URL prefetch).
+
+**Target layout — `src/server/lib/turn/`**
+- `context.ts` — `TurnContext` (resolved inputs: userId, sid, msgs, pinned, models, focusMode, spaceId, locked, settings incl. customPrompt/showThinking/useThinking, collections, include ids, notesFirst, searchCategory, abortSignal, monitor options: `feedItems`, `maxStepsOverride`, `fileRag: boolean`) and `TurnSink` (emit text / thinking / sources / file_sources / step / status / context / search_warning, `ping`, optional `requestApproval`). Route builds the sink on `recordingStream`; executor on `nullStream`, no approval (researcher refuses flagged egress — already its behaviour when absent).
+- `stream-answer.ts` — one helper for the extractor + CitationNormalizer + accumulate loop that is copied four times today (flash, writer, balanced drain tail, synthesis fallback).
+- `prepare.ts` — `prepareResearch(ctx, sink)`: app settings, search budget, notes, reformulate + pre-search (or feed items), memory/file/collection blocks, URL prefetch + budgeting → `ResearchInputs`. Moves `runReformulateAndPreSearch`, `prefetchUrlsFromMessage`, `extractUrls`, `toSearxngCategories` out of the route; executor's `reformulateAndSearch` is deleted.
+- `flash.ts`, `research.ts` (`runBalancedTurn`, `runThoroughTurn`, synthesis fallback), `image.ts` (tool schemas, render memory, leak recovery, split into helpers) — each returns `TurnResult { content, sources, fileSources, context? }`.
+- `index.ts` — `runTurn(ctx, sink)` dispatches by mode and applies the empty-answer notice.
+
+**Route after.** Validation, ownership, lock, settings, cache, `startRun`, build ctx → `streamRun(… runTurn …)` → cache + `finishTurn`. Suggest/related/resume/stop/approve and `finishTurn`/`persistMessage` stay. chat.ts ≈ 500 lines, every function < 80.
+
+**Executor after.** Builds ctx (`localTurnModels()`, feed items, `maxStepsOverride: 6`, no file/collection RAG, no thinking model), calls `runTurn`, keeps its own persistence (failure notice, user message stored first).
+
+**Monitor behaviour changes (decided 2026-10-12):** gain dedup + rerank before the thorough writer, 300-char source snippets, URL prefetch from the prompt. Not gained: the thinking model (thorough monitors stay on chat).
+
+**Phases (separate PRs)**
+1. Characterisation tests first, against fake model + fake SearXNG: route flash / balanced / thorough (SSE event types in order, stored message + sources), image with a stubbed backend (one generate), executor flash / balanced / thorough (stored answer + sources). Only `chat-context.test.ts` covers the route today; nothing covers the executor.
+   - **Done (2026-10-12):** `routes/chat-modes.test.ts` (5 tests, incl. balanced synthesis fallback), `lib/chat-executor.test.ts` (6, incl. feed items and the empty-answer notice), helper `test-support/fake-searxng.ts` (`startFakeSearxng`, `signature`). The executor tests pin today's drift (title+url sources, no dedup/rerank); phase 3 updates them deliberately.
+2. Pure moves, no behaviour change: image → flash → prepare → research → stream-answer, tests green after each.
+   - **Done (2026-10-12):** `lib/turn/` = `context.ts` (TurnContext, TurnResult, TurnSink via `createSink`, `withKeepalive`, `userQueryOf`), `stream-answer.ts` (`AnswerStream`), `prepare.ts`, `flash.ts`, `research.ts` (`toStoredSource` here), `image.ts` (`ImageJob` class), `index.ts` (`runTurn`). Route 1209 → 457 lines; every function < 80. Deviations from the plan: the empty-answer notice lives in `research.ts` (flash/image never applied it); monitor-only ctx fields (`feedItems`, `maxStepsOverride`, `fileRag`) wait for phase 3. Side effects: flash `elapsedMs` now counts from request start; flash and synthesis-fallback stream `error` parts are now logged.
+3. Executor onto `runTurn`, with the three monitor changes above and tests for them.
+   - **Done (2026-10-12):** `chat-executor.ts` 222 → 79 lines: builds a `TurnContext` with `monitor: { feedItems, maxStepsOverride }` (6, balanced only), `thinking: models.chat`, `locked: false`, no collections, runs `runTurn` on `createSink(nullStream)`, keeps its own persistence, final citation pass and failure notice. `ctx.monitor` also selects the `monitor` search budget and skips uploaded-file RAG. Gained: snippets, dedup + rerank (and the pre-search results) before the thorough writer, URL prefetch. Incidental: one 300 s timeout now covers the whole run (flash had none, the fallback had its own 120 s). Follow-up (2026-10-12): flash withdrawn from monitors (`MONITOR_MODES` in `chat-executor.ts`; API, editor, README); a stored flash monitor runs as balanced, so no migration. The flash space-RAG quirk went with it.
+
+**Risks.** Event order is a client contract (resume replays it) — phase-1 tests pin it. Closures capture `lastContext`, `fullContent`, `sources`; these become fields of the result rather than shared mutable state.
+
+### 5.8 Cloud LLM implementation plan (planned 2026-10-12)
+
+**Research findings (web, 2026-10-12; recheck once accounts exist)**
+- **Reasoning output.** OpenRouter returns reasoning by default in a separate field: `message.reasoning` (alias `reasoning_content`), streamed as `delta.reasoning_details[]`. Cortecs uses `reasoning_content`, `thinking_blocks` (Anthropic only), or mixes it into `content`, depending on the upstream provider.
+  - We call `createOpenAI(...).chat()` from `@ai-sdk/openai` 4.0.83. Its chat model has no handling for any of these fields (checked in `dist/index.js`; `reasoning-delta` is emitted only by the Responses API model).
+  - Consequence: separate-field reasoning is **silently dropped**. It never leaks into the answer, but "show thinking" shows nothing for such models. Only `<think>` tags inside `content` reach `ThinkExtractor`, and those are handled as today.
+  - Reasoning tokens are billed as output either way. OpenRouter: in `completion_tokens`, with `completion_tokens_details.reasoning_tokens`. Cortecs: in `completion_tokens`.
+  - On OpenRouter, reasoning counts against `max_tokens`. If it uses up `RESEARCH_MAX_TOKENS` (6000), the answer is empty with `finish=length`, and the reasoning is still billed.
+- **Cost reporting.**
+  - OpenRouter: `usage.cost` (credits ≈ USD) arrives in the final chunk of every response, with no opt-in. It is also retrievable afterwards through `/generation?id=`.
+  - Cortecs: `usage` has `prompt_tokens`, `completion_tokens` and `total_tokens`, with **no cost field**; usage is in the last streamed chunk. Prices are per model per 1M tokens (Models API / console). The billing currency is not stated in the docs: check it in the console.
+  - Cortecs request extras worth exposing per provider: `eu_native`, `allow_zero_data_retention`, `preference` (speed/cost/balanced).
+  - Both providers offer a provider-side hard limit (an OpenRouter key credit limit; Cortecs budgets), which makes a backstop against our own bugs.
+- **AI SDK usage.** `streamText`'s `onFinish`/`usage` gives `inputTokens`, `outputTokens` and `reasoningTokens`, but not OpenRouter's `cost`. Getting that needs a `fetch` wrapper that reads the final SSE chunk.
+
+**Design decisions taken here (flag if you disagree)**
+- **Cost comes from the price table** (tokens × catalogue price), the same for both providers. OpenRouter's reported cost is a later refinement (a fetch wrapper), not in v1. The provider-side limits are the hard backstop.
+- **Separate-field reasoning is not shown in v1.** Switching cloud providers to `@ai-sdk/openai-compatible`, which is believed to map `reasoning_content` to reasoning parts, is unverified. Test it with the fake server (it already emits `reasoning_content`) before adopting it.
+- **Per-entry `maxOutputTokens`** in the catalogue, so a reasoning model can be given room beyond `RESEARCH_MAX_TOKENS`.
+- **One recording point:** `languageModel(target)` wraps a cloud target with AI SDK middleware (`wrapLanguageModel`), which records usage when the stream finishes. Every call site is covered without being touched: researcher steps, writer, flash, synthesis fallback.
+- **The cache key gains the model id.** Otherwise a cloud answer would be served to a local request and the reverse.
+
+**Data**
+- `app_settings['llm_catalogue']` is JSON, stored and validated like the search policy (`policy.ts`). It holds:
+  - **Providers:** id, label, base URL, `apiKeyEnv` (the env var name; the key itself never goes in the DB), currency, monthly cap, request extras (e.g. `{ eu_native: true }`), enabled.
+  - **Models:** id, provider id, model name, label, tag `chat | thinking | both`, `contextTokens`, `maxOutputTokens`, price in/out per Mtok (in the provider's currency), enabled.
+- `user_llm_access` (user_id, provider_id, monthly_budget). A row means access to that provider. An admin-only per-user flag `cloud_enabled` lives in a new `users.cloud_enabled` column, never in the user-editable settings JSON.
+- `llm_usage` (user_id, provider_id, month, cost, input_tokens, output_tokens, requests), with PK (user, provider, month). This mirrors `search_usage`. The global cap check is SUM(cost) per provider and month.
+
+**Request flow**
+1. The client sends an optional `modelId` with `POST /chat`.
+2. `resolveTurnModels(userId, modelId, focusMode, locked)` in `llm.ts` (or a new `llm/cloud.ts`):
+   - It starts from `localTurnModels()`.
+   - It forces local, with a reason, when: the space is locked; the mode is image; the user is not enabled; the user has no access to that provider; the model is unknown or disabled; the user's budget is spent; or the provider's global cap is reached.
+   - Otherwise it replaces the slots the entry's tag allows. `chat|both` replaces chat and flash (decided: flash follows the cloud pick). `thinking|both` replaces thinking.
+3. A fallback adds a `model_notice` SSE event, which the client shows as a footer line like the search warnings. It is emitted right after `session`.
+4. The cloud `ModelTarget` carries `billing: { userId, providerId, priceIn, priceOut }`. The middleware records to `llm_usage` from `onFinish`/the `finish` part.
+5. The pre-check only needs remaining > 0. One turn can overshoot by its own cost, which `maxOutputTokens` × steps bounds.
+
+**Admin UI** (English only)
+- A new `AdminModelsPanel.tsx`, modelled on `AdminSearchPanel.tsx`:
+  - provider and model tables
+  - a "Test" button per model, reusing the `/admin/models-test` logic on a catalogue entry
+  - this month's spend per provider against its cap
+- The `AdminPanel` users list gets, per user: a cloud on/off toggle, a budget per provider (blank = no access), and this month's spend.
+- Endpoints: `GET/PUT /admin/llm-catalogue`, `GET/PUT /admin/users/:id/llm-access`, `GET /admin/llm-usage`.
+
+**Client**
+- `GET /chat/models` returns the user's selectable cloud models, with the remaining budget per provider (empty when not enabled).
+- A model chip beside the focus-mode chip in `ChatInput`, hidden when the list is empty. It is per message and resets to local after each send. It must work at phone width.
+- A thinking-only entry is listed only in thorough mode.
+
+**PRs**
+1. **Catalogue:** schema plus validation, the admin panel, and a test button. No user-visible change.
+   - **Done (2026-10-12):** `shared/llm-catalogue.ts` (types), `server/lib/llm-catalogue.ts` (zod schema, `loadCatalogue`/`saveCatalogue`/`keyStatus`/`cloudTarget`), admin `GET/PUT /admin/llm-catalogue` + `POST /admin/llm-catalogue/test` (shares `probeChat` with models-test), `AdminModelsPanel.tsx` (tab "Cloud models", OpenRouter/Cortecs presets), README note, `admin-llm-catalogue.test.ts` (10). Guards: https only (http for localhost), key env var must end in `_API_KEY` (else an admin could send e.g. JWT_SECRET to any URL), ids fixed once saved. Not yet: provider request extras (Cortecs `eu_native` etc.) — needs a body-merging fetch wrapper, fits PR 3.
+2. **Access and usage:** the tables, admin per-user controls, the usage middleware, and the usage view. Tests: middleware cost arithmetic (fake server usage chunk); cap aggregation.
+   - **Done (2026-10-13):** `users.cloud_enabled` column; tables `user_llm_access` (cascade on user delete) and `llm_usage` (no FK, so a deleted user's spend still counts towards the cap); `lib/llm-usage.ts` (`costOf`, `recordLlmUsage`, `userSpend`, `providerSpend`, `monthlyLlmUsage`, `get/setLlmAccess`, `allLlmAccess`, `meteredUsage`); `ModelTarget.onUsage` + `usageMiddleware` in `llm.ts` (wrapGenerate + the stream's finish part; llm.ts stays DB-free); admin `GET /admin/llm-usage`, `PUT /admin/users/:id/llm-access`; the admin test probe is metered. UI: `AdminCloudAccess.tsx` as a "Users and spend" section of the Cloud models tab (not the Users table — cramped on a phone, and keeps cloud settings together). Fake server can now report `usage`. Tests: `llm-usage.test.ts` (6), +2 in `admin-llm-catalogue.test.ts`.
+   - Known gap: a stream aborted before its finish part (user stop, timeout) is not recorded, though the provider bills the tokens it generated. The provider-side key limit is the backstop; reading the generation id afterwards (OpenRouter `/generation`) could close it later.
+3. **Per-request resolution:** `modelId`, `resolveTurnModels`, the fallback notice, the cache key, the lock guard. Tests: each fallback reason; locked space stays local; flash follows the cloud pick; cache separation.
+   - **Done (2026-10-13).** Decisions applied as proposed: a thinking-only pick in thorough fills the thinking slot only and switches thinking on for that turn (`forceThinking` overrides `settings.useThinking`); a `both` pick fills chat, flash and thinking, so the writer runs on it too; a mid-turn cloud failure fails the turn (no local retry); memory and document excerpts go to the cloud model.
+   - Code: `lib/cloud-models.ts` (`resolveTurnModels`, reasons `locked | mode | unavailable | not_allowed | budget | cap`, English messages); `chatSchema.modelId`; the route resolves before the cache key, adds the answering model to the cache scope, and emits `{type:'model_notice', reason, message}` right after `session` (the cached path too); `ModelTarget.maxOutputTokens` + `outputCap()` used by the researcher, writer, synthesis fallback and flash; provider `extraBody` (validated: ≤ 10 primitive fields, none of model/messages/stream/tools/output limits), merged into each request by a `fetch` wrapper in `makeProvider` and part of the provider memo key; an admin field for it (JSON). Monitors and image mode are unchanged and local.
+   - Tests: `routes/chat-cloud.test.ts` (15): flash on the cloud model with extras, output cap and metering; cache separation both ways; thinking-only pick in thorough (research on the cloud, writer local); the notice and local answer on refusal; locked space; slot filling; every refusal reason. +1 catalogue validation test (an extra overriding `model`).
+
+4. **Picker UI:** the chip, `GET /chat/models`, the remaining-budget display, and the i18n en/sv strings for the chip and the notice.
+   - **Done (2026-10-13), with local providers added at the user's request.**
+     - Server: `GET /chat/models` (`pickableModels`: enabled, keyed, granted, cloud ones with budget and cap left); a `{type:'model', id, label}` event after `session` when a pick is honoured (cached path too); notice texts say "default model".
+     - Local providers: `CloudProvider.kind: 'cloud' | 'local'` (stored catalogues without it read as cloud). Local: any http(s) URL, key env var optional, no currency/cap/prices, not metered, access = a `user_llm_access` row (budget ignored, stored as 0), allowed in a locked space only when `isLocalEndpoint(baseURL)` (extracted from `remoteModelEndpoints` in `space-lock.ts`). Cloud keeps https-or-loopback and a required key var (now checked in `superRefine`).
+     - Client: `useModelPicker` (list refetched whenever `busy` turns false; a pick that no longer fits the mode/space/budget is dropped), `ModelPicker.tsx` (select beside the modes, grouped Cloud/Local, remaining budget per cloud model, tooltip naming what a cloud provider is sent), `useChat` sends `modelId`, resets the pick once sent (`onModelUsed`), and appends "Model: X." or the localized notice to the answer footer. Admin: provider kind select and "Local server" preset; local providers get an access tick instead of a budget. i18n en/sv: `model.*`, `answer.byModel`, `modelNotice.*`.
+     - `ModelFallbackReason` moved to `shared/llm-catalogue.ts`.
+     - Tests: +4 in `chat-cloud.test.ts` (local answers keyless and unmetered, in a locked space; local still needs a grant; `/chat/models` contents and budget drop-out), +4 in `admin-llm-catalogue.test.ts` (cloud without key, cloud on LAN http, local accepted, old catalogue read as cloud). 740 tests.
+5. **Privacy warnings for cloud models** (requested 2026-10-13, done):
+   - The input warning now leads with "Not private: this message leaves your server", and the answer footer says "Model: X (cloud — this message was sent to Provider)". The `model` event carries `kind` and `provider`.
+   - One-time acknowledgement: `settings.cloudAcknowledged` (the user's own consent, so in their settings). Asked by `useModelPicker.choose` on the first cloud pick (confirm dialog), and enforced by `resolveTurnModels` (new reason `unacknowledged`), so no client path skips it. Local providers need none.
+   - Guide "Keeping things private" (en/sv) gains a cloud-models paragraph; the README's opening claim names the opt-in exception.
+   - Admin: an amber line on a user's card while they have picking on and a cloud budget.
+   - Tests: +1 in `chat-cloud.test.ts` (unconfirmed cloud pick refused with no cloud call; a local pick still works).
+6. **Store the answering model with each message (done 2026-10-14).** A `messages.model` column (JSON `{id, label, kind, provider}`, null for default-model answers), written by `persistMessage` from `ResolvedModels`, and returned by history so a reopened chat shows a cloud badge on those answers. Touches: `db.ts` (column + ALTER), `persistMessage`/`finishTurn` (a new field on `TurnTail`), the history route and its client type, the message view. Also worth using for the export, so a downloaded chat says which answers left the server. A cached answer can take the request's resolved model: the cache key includes it, so the text came from that same model.
+
+**Known gaps (found while building PRs 1–3, 2026-10-13)**
+- ~~Mid-turn cloud failure is reported generically~~ (item 11). An HTTP error or timeout from the cloud model ends as the empty-answer notice (or the synthesis fallback on the same cloud model, which fails too); the provider's error text is only logged. There is no local retry, by decision.
+- ~~Aborted calls are not metered~~ — now estimated (item 11), and corrected to OpenRouter's real figure by generation id when it has one (item 14). A stream stopped by the user or a timeout never reaches its finish part, so its tokens are unrecorded although billed. Backstop: the provider-side key limit. Fix later: OpenRouter `/generation?id=`.
+- **The budget is a pre-check only.** One turn may overshoot by its own cost: thorough is up to `maxSteps × maxOutputTokens` for the researcher plus the writer. Two parallel turns of one user can both pass the check.
+- ~~Cost is estimated~~ — both providers' own `usage.cost` is now used when the provider's `reportedCostUnit` is set (item 9); the catalogue estimate remains the fallback. OpenRouter's credit unit (= USD) is from its docs, not yet seen on the wire.
+- ~~Separate-field reasoning is dropped~~ — shown for cloud models (item 11); local and default models still drop it. "Show thinking" shows nothing for cloud reasoning models; their reasoning tokens count as output.
+- **Flash on a cloud model uses the entry's `maxOutputTokens`**, not `FLASH_MAX_TOKENS` (400), so a reasoning model has room to answer, at a higher possible cost per flash turn.
+- ~~Usage is per user, provider and month only~~ — each answer now stores its own cost (item 10); per-chat totals would be a sum over its messages.
+- **Catalogue values are trusted.** A wrong `contextTokens` overflows the provider's window or wastes it; nothing checks it against the provider's model list.
+- **Months are UTC** for budgets and caps, as for the search quotas.
+- **Open, unreproduced (2026-10-14): a cloud pick sent while the menu showed Default.** Firefox, normal tab. Sequence: cloud message (with the one-time confirmation), server rebuilt and restarted, page reloaded (`GET /` 09:10:23), chat reopened, follow-up typed without touching the menu → server log `[cloud] turn on cortecs/…`; the footer confirmed cloud and cost. A later follow-up after switching the menu back and forth went to the default model. Not explained by the code (display and sent value share one state; the pick resets on send); the browser-restore theory predicts the opposite mismatch. Safeguards added: `autoComplete="off"` on the menu, pick reset on chat switch. If it recurs: check the `/api/chat` request body for `modelId` in devtools before sending.
+- ~~The model is not saved with the message~~ — fixed by item 6: `messages.model` (JSON `AnswerModel` in `shared/llm-catalogue.ts`), written by `persistMessage` via `TurnTail.model` (`answerModelOf(resolved)`; the cached path too), parsed in `toMessages`, kept on the live answer by `useChat`, shown as `ModelBadge` in `MessageList` (amber "Cloud · Provider" for cloud, plain label for local) and in Markdown exports as `**Assistant** _(model: X, cloud — sent to P)_`. Test: the cache test now checks the stored model of fresh, cached and default answers. The live footer note stays as well.
+- **Local providers in locked spaces are judged by address only**, as the locked-space warning is: a hostname ending in `.lan`/`.local`/`.internal` counts as local without DNS resolution. The admin controls the catalogue, so this trusts the admin's naming.
+- ~~`useChat` over the 80-line rule~~ — split 2026-10-14: `hooks/chat-run.ts` (`ChatRun` class folds stream events into the answer, log and footer; pure `answerFooter`), `useLiveAnswer` (on-screen state + `clearLive`), `useEgressApproval`, `useMessageActions` (pin/delete), and `retryOf` for regenerate. `useChat` keeps state wiring, `run` and `settle`; every function < 80. New `chat-run.test.ts` (9). `EgressApproval` now lives in `chat-run.ts`.
+- **No browser check yet** of the picker or the admin cards at phone width. The cloud disclosure is shown as a visible line under the input while a cloud model is picked, since a `title` tooltip never shows on a phone.
+7. **Admin clarity and the local guard (2026-10-14, done).** Tab renamed "Models" (it holds local providers too); "Providers (cloud and local)" heading; a Cloud (amber) / Local (grey) tag per provider card. The catalogue refuses a `local` provider whose `baseURL` fails `isLocalEndpoint`, since "local" switches off every cloud warning. A catalogue stored before this with a remote "local" provider now fails validation on load and is ignored as a whole (logged), like any invalid stored catalogue. Keys stay in env by decision: a pasted key would sit in plaintext in the SQLite file and its backups.
+
+8. **Per-model extras and lists (2026-10-14, done).** `CloudModel.extraBody`, merged over the provider's in `cloudTarget` (`mergeExtras`; the model wins); extra values may also be lists of text (≤ 20), for Cortecs `allowed_providers`. Admin: an extras field per cloud model card. Tests: +1 route (model extras override provider extras on the wire), +2 catalogue (lists accepted; a model extra overriding `model` refused). Cortecs fields per its API reference: `preference` (speed|cost|balanced), `eu_native`, `allow_zero_data_retention`, `allowed_providers` + `provider_order: "custom"`; the shape of `allowed_providers` (list of provider names) is assumed, not verified. Alternative found by the user (2026-10-14): the Cortecs console sets routing preference, retention and EU-only per account, optionally locked against per-request overrides; the user uses that, with Queriocity's extra request fields left empty.
+
+9. **Provider-reported cost and routing (2026-10-14, done).** Found with a real Cortecs request: `x-cortecs-provider: entrim` header (exposed via `access-control-expose-headers`), an undocumented `usage.cost` (25 for 14 + 73 tokens = millionths of a euro, rounded up; matched entrim's catalogue prices), `reasoning_content` as a separate field, and `max_tokens: 5` ignored (73 completion tokens). The AI SDK keeps the headers (`response.headers`) but drops `usage.cost` from `usage.raw`, so `lib/llm-metering.ts` reads the raw response in the provider's fetch wrapper (JSON clone, or SSE lines in passing so the usage chunk is read before the SDK's finish). A metered model now gets its own provider instance and `ResponseProbe` per `languageModel()` call, relying on one instance's calls running one after another. `CloudProvider.reportedCostUnit` (OpenRouter 1, Cortecs 0.000001; unset = estimate) and `callCost` decide what is charged. `AnswerModel.via` is filled from the calls (`ResolvedModels.observed`), stored at `finishTurn` and sent again in `done`; badge "Cloud · P via H", footer and export name it. Tests: `llm-metering.test.ts` (3), +1 `llm-usage`, +1 route (reported cost charged, `via` stored and in `done`). The user's existing Cortecs provider predates the field: set **Cost reported by the provider** on it. The user set a 100k output limit in the Cortecs console with overrides locked; whether that lock also covers `max_tokens` is unverified.
+
+10. **Every answer records its model and cost (2026-10-14, done).** `AnswerModel.kind` gains `default` (the env model's name in `id`/`label`, no provider); `answerModelOf(resolved, focusMode)` falls back to it (flash → flash model, else chat), and the monitor executor stores its default chat model too. `AnswerModel.cost`/`currency`: the sum of the turn's metered calls (`ResolvedModels.observed`, fed by `meteredUsage`'s `onCall(u, cost)`), so reported cost where the provider's unit is set, else the estimate; absent for local and default models and for a cached replay (no calls). UI: badge, footer and export still name only picks (`isPicked`); the badge tooltip adds the cost. Rows stored before this have `model` null. Tests updated (cache test: default records and the cloud answer's cost; routed test: cost in `done` and stored; executor: default model stored), +2 `chat-run.test.ts`.
+
+11. **Errors, reasoning, cut-off calls, and access in the Users tab (2026-10-14, done).**
+    - `llm-metering.ts` middleware now: sets `includeRawChunks` and turns raw `delta.reasoning_content` (Cortecs, vLLM) / `delta.reasoning` (OpenRouter) into `reasoning-start/delta/end` parts, dropping the raw parts (and stops if the SDK ever emits reasoning itself); reports a stream that ends without a finish part (stop, timeout, mid-stream failure) with an estimate (`TokenUsage.estimated`: prompt JSON ÷ `CHARS_PER_TOKEN`, output from the text and reasoning received); a request stopped before the reply is estimated as prompt-only, a refused one (HTTP error) is not recorded; passes provider errors (not aborts) to `ModelTarget.onError`. Gotcha: a `ReadableStream.pull` that enqueues nothing is not called again, so `pull` loops until it produces a part.
+    - The resolver keeps the turn's first error (`observed.error`); the route emits `{type:'model_error', provider, message}` before `done`; the footer appends "Cortecs returned an error: …".
+    - Reasoning is shown only for cloud (metered) models; local picks and the default models still drop a separate reasoning field.
+    - Admin: per-user access moved to Users → **Models ▾** fold-out under each row (amber when picking is on); the Models tab keeps a Spend summary. `AdminCloudAccess.tsx` exports `useCloudAccessData`, `UserCloudAccess`, `pickingEnabled`, `CloudSpendSummary`.
+    - Tests: `llm-metering.test.ts` +3 (reasoning before text, no raw parts; a stopped call reported as an estimate without an error; a refused call's message passed on and not recorded), route +1 (`model_error` before `done`), `chat-run.test.ts` +1. Fake server gains `error` steps.
+
+12. **Cost in the footer, and a context meter per model (2026-10-14, done).** The live footer ends with "Cost: 0.000025 EUR." when the answer's model carries a cost (`formatCost` in `client/lib/money.ts`, shared with the badge tooltip). `GET /chat/models` now returns `ModelChoices { models, defaults: { flash, chat, thinking } }`, each with the meter's whole (`meterBudgetChars` in `trim-messages.ts`: context × 0.8 × chars/token, also used by the researcher's report). `useModelPicker` works out the next message's budget (pick, else flash / thinking when thorough with thinking on / chat); while idle, `App` rescales the last report's `budgetChars` to it, and the meter popup names a picked model. Only the total is rescaled: which history a different window would keep is known after the server trims for it. Default context stays env-configured (`CONTEXT_TOKEN_LIMIT` etc.); catalogue models already had their own **Context tokens**. Tests: route +1 (budgets per model and defaults, defaults also with picking off), `chat-run` cost assertion.
+
+13. **OpenRouter checked on the wire (2026-10-14).** `deepseek/deepseek-v4.1-flash`: `usage.cost` is plain USD (0.00000858; "In whole USD" is right), the host is a top-level `provider` ("Sail Research") in every chunk (`X-Provider-Name` is exposed but was absent), reasoning streams as `delta.reasoning` (plus `reasoning_details`), usage with cost in the last chunk, and prompt caching shows up (`cached_tokens: 31`, already in the reported cost). Prices via Sail: $0.09 / $0.30 per M. `x-generation-id` header: usable later for exact cost of stopped calls (`/generation?id=`). Fix: OpenRouter sends `"content": ""` with each reasoning chunk and the first chunk yields response metadata, which closed the injected reasoning block every chunk; reasoning now closes only on real text, a tool call, the finish or an error. Replay test of the recorded stream in `llm-metering.test.ts`. OpenRouter's privacy options are a nested `provider` request object, which extra fields cannot express; account settings instead.
+
+14. **Exact cost of stopped OpenRouter calls (2026-10-14, done).** The probe keeps each response's `x-generation-id`; a cut-off call's estimate carries it (`TokenUsage.generationId`). `meteredUsage` then runs `reconcileGeneration` in the background for USD providers: `lookupGeneration` (`GET {baseURL}/generation?id=`, bearer key) retried after 3 s, 15 s and 60 s (when stats appear is undocumented; 404 until then), and on success records a correction row (real minus estimated cost and tokens, `requests` 0, in the call's month). Requests stopped before any reply have no id and keep the estimate. The answer's own stored cost (item 10) is not corrected; it keeps the estimate. Tests: `llm-usage` +2 (correction after a 404 then data; estimate kept when never reported), `llm-metering` +1 (a mid-stream cut-off carries the generation id).
+
+15. **A pick lasts for the chat (decided 2026-10-14, replacing "resets after each send").** `useChat` no longer resets the pick on send (`onModelUsed` removed). `App` resets it when `sessionId` changes, except once for the id a new chat just received (`createdSessionRef`), so the first message of a new chat keeps it; reopening any chat, or starting a new one, goes back to the default. Wording updated: `model.pickTitle` (en/sv), the Guide's privacy paragraph (en/sv), README. The amber menu and the cloud warning line stay visible while the pick holds.
+
+16. **Small additions and the menu reworked (2026-10-14, done).**
+    - Extra request fields take any JSON (`JsonValue`): at most 10 top-level fields, nested at most 3 levels, 2000 characters; reserved top-level keys still refused. Lets OpenRouter's `{"provider": {"data_collection": "deny", "zdr": true}}` through. A model's field replaces the provider's field of the same name as a whole (shallow merge).
+    - Separate-field reasoning is converted for every model: `languageModel` wraps unmetered targets in `modelMiddleware({}, {})` (renamed from `usageMiddleware`; `onUsage` now optional).
+    - A stopped call's real cost also corrects the stored answer: `reconcileGeneration` → `onCorrection(delta)` → `correctAnswer` (held as `pendingCorrection` until the answer is stored) → `addAnswerCost` (`json_set` on `messages.model`). `finishTurn` gains `onStored`, which the route wires to `attachAnswer`. `meteredUsage` takes `{ onCall, endpoint, onCorrection }`.
+    - Menu: "Default (gemma4-large)" names the default model for the mode (`ModelChoices.defaults` now `{ model, budgetChars }` each); one group per cloud provider headed "Cloud (Cortecs) — 4.20 EUR left"; local models share a "Local" group; the menu is amber only for a cloud pick.
+    - Tests: catalogue +1 (nested accepted, too deep refused), metering +1 (unmetered reasoning), usage +1 (answer cost corrected, default answer untouched) and a correction assertion; route test updated for the default model's name.
+
+17. **Display names for the default models (2026-10-14, done).** `CHAT_MODEL_LABEL`, `THINKING_MODEL_LABEL`, `SMALL_MODEL_LABEL` (optional; `ModelTarget.label`, `displayName()` falls back to the model name; a role borrowing the chat model borrows its label). Used by the menu's "Default (…)" and the stored default-answer record; catalogue targets carry their entry's label. README env block documents them. Test in `llm.test.ts`.
+
+18. **Every answer names its model (2026-10-14, done).** Default-model answers now get a grey "Default (Gemma4-26B)" badge, "Model: default (…)." in the live footer and "(model: default (…))" in exports. `client/lib/answer-model.ts` (`describeAnswerModel`, `answerModelBadge`) replaces the badge's and the footer's separate wording; `isPicked` removed. Answers stored before item 10 have no model and stay unlabelled. Tests: `answer-model.test.ts` (2), `chat-run` updated.
+
+**Decided questions (2026-10-13, all as proposed)**
+- A thinking-only entry picked in thorough mode: replace only the thinking slot, and switch thinking on for that turn even if the user setting is off? (Proposed: yes.)
+- `useThinking` off, plus a `both` entry in thorough: does the writer also go to the cloud? (Proposed: yes, since the chat slot is replaced.)
+- When the cloud model fails mid-turn (HTTP error or timeout): fail the turn with the error (proposed for v1), or retry on local? A retry would need the turn re-run from scratch.
+- Do memory, file and collection excerpts go to cloud models? They are part of the prompt, so yes unless filtered. (Proposed: allowed. Locked spaces already stay local, and the picker tooltip says documents are sent.)
+
+## 6. Whole-collection tasks (planned and implemented 2026-10-14, uncommitted)
+
+Plan: `~/.claude/plans/peppy-honking-map.md`. Collections used to feed only top-K excerpts (`buildCollectionBlock`), which can't cover tasks about the whole corpus.
+- `lib/files/collection-coverage.ts`: `coverCollection` sends full texts when they fit `meterBudgetChars(answer model)`, else per-document digests (generic structured prompt) by the answer model. Concurrency 3 when the model is metered (cloud), else 1 (user: local endpoint can't run requests in parallel). `fitTexts` water-fills the trim. Table `resource_digests` (file_id, model=`baseURL model`, text_hash over prompt+input).
+- `turn/collection.ts`: `runCollectionTurn`, dispatched from `runTurn` when `wholeCollection` and collections are set (not image mode). One `streamText` call with no researcher loop: the loop would resend the full collection at every step. No web search; `cacheable: false`; `answeredBy` gives the stored badge the right default model. Events: `documents` step (in-place progress via `update`), `coverage` (footer replaces search count).
+- Client: `Whole collection` checkbox in the collections group (`CollectionsGroup` in ChatInput); `wholeCollection` → useChat → streamChat; footer `answer.documents*`; `log.documents`.
+- Template `collection-report` (`wholeCollection: true` turns the switch on and opens the sources picker).
+- Step 4 deviation from the plan: no `POST /collections/:id/report`. Instead, **Analyze in chat** on the collection page opens a new chat with that collection picked and whole-collection on. The answer is saved with the existing answer→note action. This reuses streaming, progress, cancel, the model picker and metering, and avoids a long blocking request.
+- Open: whole-collection mode ignores space memory and file context (only user memory + collection); thorough + useThinking answers (and digests) on the thinking model.
+- 2026-10-14: *Summarize resources* hidden in collections and its route (`/spaces/:id/transform`) refuses them (400 `COLLECTION_HOLDS_NO_CHATS`). It saved a memory that nothing shows or reads, and read only the first 24k chars. Old summaries left in place; they matter only if the collection is promoted.
+- 2026-10-14: resource detail shows stored digests (folded *Digests* section, after the indexed excerpts). They come in `GET /files/:id` as `digests` via `storedDigests`. The model label is resolved from env models and the catalogue, else the raw model name. Stale digests (text changed since) are still listed until they are regenerated.
+- 2026-10-14: default (local) model errors now reach the answer footer (`model_error`, named by the model's label). `resolveTurnModels` always returns `observed` and gives every local target an `onError`; `languageModel` passes `onError` to unmetered models. Found while testing whole-collection mode on the Intel B390 (Vulkan): llama.cpp lost the GPU (`ErrorDeviceLost`) about 305 s into a 43k-token prompt read at ub 2048. Suspect the xe driver's job timeout; kernel log pending. queriocity's connection itself held for 10+ min in a direct test.
+- 2026-10-15: the `TimeoutError` at about 320–360 s was Bun's fetch, not LiteLLM, zap or the GPU. Reproduced against dummy servers on zap and on this machine: no response within about 360 s means Bun gives up and resets the connection. `timeout: false` disables this (verified at 400 s). `providerFetch` in llm.ts now sends it on every model call, and every provider uses `providerFetch`. Capacity at -ub 512 with a 10 s xe job timeout (the kernel's maximum) is not measured yet: 19.5k tokens read OK in 97 s.
+- 2026-10-16: locked collections and resources (`uploaded_files.locked`, collection `spaces.offline`, `chat_sessions.locked`); `lib/files/locked.ts`. A turn is locked if its space or chat is, or it reads a locked collection, a pinned resource or an attached resource (`attachedFileIds`). Unlocked turns leave locked resources out of all retrieval via `unlockedOnly` (`includeLocked = false` by default everywhere). After a locked turn outside a locked space the chat is marked locked (`done.chatLocked`), and memory extraction, indexing and save_to_memory are skipped there (`spaceWrites`). Collections and resources unlock freely. Not covered: user memory (save_user_fact / user facts) behaves as in locked spaces, i.e. still allowed.
+- 2026-10-16 (later): vocabulary split. **Confidential** is for content (resources: `uploaded_files.confidential`, renamed from `locked` by a migration; collections: `spaces.offline`); **locked** is for spaces and chats. `lib/files/confidential.ts`. Added: `chat_sessions.locked_by` (JSON names) shown in the banner; the client asks before a confidential pick, attachment or Analyze locks a chat; the list shows effective confidentiality (own flag or via a collection); turn-level tracking of confidential documents left out of unlocked searches (AsyncLocalStorage `trackLeftOut`, `nearestChunks` runs a second query), plus a picked collection's members, giving one footer note (`confidential_excluded`). Unlock rule left as is, one per word: locked containers are one-way, confidentiality is removable at any time.
+- 2026-10-16: user memory gap closed: `save_user_fact` is not offered in locked turns (and not mentioned in the prompt), and `suggestUserMemories` skips locked chats (own lock or locked space). README: 'Three levels of protection' (0 cloud, 1 local + egress guard, 2 locked/confidential), with level 2's edges listed.
+- 2026-10-16: task-aware map-reduce (`collection-extracts.ts`). Above `collection_full_text_tokens` (admin, default 30000) each document is read for the message (task = message without attachments, `splitAttachments`), with an attached draft's card (in-memory cache). Long documents are read in parts. Extracts are cached in `resource_extracts` (file, model, hash of prompt+task+card+text; newest 20 kept per file). NOTHING RELEVANT gives the footer count. A failed extract falls back to the digest. Digests moved to `collection-digests.ts`; coverage modes are now full | extract. Next: evaluation on the user's real collection.
+- 2026-10-16: after the first comparison (glm-5-flash, 4 papers: full text was better on links between papers and style, map-reduce on quotes and hedging, and probably got one author list wrong): each map call now gets the other titles and notes bibliography and citations to them. Separate cloud threshold `collection_full_text_tokens_cloud` (default 1,000,000, so the model's context decides), chosen by `model.onUsage`. Steps `readFull` / `combine` while the prompt is read, and `write` emitted at the first output (`onFirstOutput`).
+- 2026-10-16: Explore mode + Auto. `collectionMode` (auto|excerpts|whole|explore, shared/context.ts) replaces `wholeCollection`; routes default to auto when collections are picked. `turn/collection-mode.ts` (small-model choice, excerpts fallback, `collection_mode` event). `files/collection-parts.ts`: part = 3 consecutive chunks, overlap stripped (`joinChunks`), `partOfChunk`; outlines by the small model cached in `resource_outlines` (by part text hash), made lazily by the `outline` tool. `turn/collection-agent.ts`: generateText tool loop (list_documents, outline, search_collection, read_part, note), `prepareStep` restates the notes and `compactReads` keeps the last 2 part texts; step limit `collection_explore_max_steps` (20); answer streamed from the notes; `exploration` event for the footer. Not yet tried on a real model.
+- 2026-10-16: first Explore test (4 papers, glm-5-flash): it missed C1's contracts because the global top-8 was filled by C2 (18 of 26 excerpts mention contract, against 4 of 19 for C1). Search is now spread per document (`searchSpread`: up to 2 per document, best first across documents, 8–30 in all; `searchFile` in uploads-search), with an optional `doc` field, and the prompt requires checking a document itself before calling it uncovered. Notes step is `readNotes`; the footer says 'model calls' (the log header counts log rows).
+- 2026-10-16: map-reduce cost watch. Same report on glm-5-flash (Cortecs → entrim), 4 papers: 0.0086 EUR / 133 s before the bibliography lines (other titles + authors/venue/funding/citations per extract), 0.02 EUR / 276 s after (reading pass 46 s → 142 s). The added output is only about 1–1.5k tokens in all, so most of the jump is probably variance: reasoning-token volume and Cortecs host routing. One run each, so not separable. Kept the lines: they recovered the citation links and author lists. Full text on the same model: 0.0075 EUR / 147 s, so cloud models default to full text (`collection_full_text_tokens_cloud`). To check: rerun a report (extracts cached, so the footer shows only the reduce cost) and a few fresh runs to see the spread. Per-call usage isn't logged (`llm_usage` is monthly totals); add it if this needs measuring. Also added to the reduce instructions: claims about all/several documents must hold in each section (the 'Warg and Skoglund author all four' error).
+- 2026-10-16: per-answer token counts. `onTokens` hook in `modelMiddleware` for every model (local included), summed per turn in `TurnObserved.tokens` (input, output, reasoning when >0, calls, estimated) and stored in the answer's `model.tokens`. Shown only in the badge tooltip (`describeAnswerModel`). The footer now names just the model (`answerFooterNote`); provider and via are on the badge text, cost and tokens in the tooltip, errors stay in the footer. Small-model helpers aren't counted.
+- 2026-10-16: Explore on gemma4-26B (local): fast (101 s, 11 calls) but thin. 2 searches, 2 reads, 3 notes; it never checked C1 or C4, and 4 calls left no trace. Changes: (1) every step's tool calls and tool errors logged (`[explore] step n: ...`); (2) `firstLook`: the server runs the spread search with the message before step 1 and puts each document's nearest passages in the instructions; (3) the answer gets the notes plus every passage a search showed (`seenBlock`, about 15k chars). embedText has no timeout (as elsewhere), so a hung embedding server stalls the first look. Next: if local is still weak, Auto could prefer Whole over Explore for local models on small collections.
+- Idea, not done (user's call 2026-10-16): Auto could prefer Whole collection on local models when the collection fits the local full-text threshold (30k), and choose map-reduce or Explore above it. Reason: on gemma4-26B Explore searches once, reads two parts and stops, while Whole reads everything. That would make Auto model-dependent; revisit if local Explore stays weak.
+- 2026-10-16: second gemma Explore run: C1 found thanks to the first look, but 0 notes and 2 parts read that never reached the answer (thin, and wrongly said 'no safety contracts'). Changes: `prepareStep` sets `toolChoice` to note after any read_part; `readsBlock` passes parts read that no note covers (keyed doc:part) in full to the answer, ranked by closeness to the question (`partCloseness`, nearest excerpt per part), within min(20k chars, 25% of the model's room). Found while testing: sqlite-vec returns nothing when the chunk-id filter names an id without a vector, so one unembedded excerpt makes a whole document unsearchable (all searches, not only Explore). Ingest embeds every chunk, but worth knowing if a reindex fails part-way.
+- 2026-10-16: the forced note broke on gemma via llama.cpp/LiteLLM. It sent `part` as a string, so read_part failed validation; the note was then forced anyway, and it ignored `toolChoice`, which makes the SDK throw ToolChoiceViolationError and abort the whole run. Now: part numbers are coerced (`partNumber`); after a *successful* read the next step offers only `note` (`activeTools`) plus a NOTE_NOW instruction instead of enforcing it; the step count survives a failure. Lesson: don't use `toolChoice: {type:'tool'}` with local models.
+- 2026-10-16: third gemma run: it explored properly (searched each document, read a part each from C1 and C2, noted both) but the answer was brief. Cause: noted parts were excluded from the answer and its notes were one sentence each, and it read only one part per document. Changes: every part read goes to the answer (noted or not), ranked and capped as before. Relevance floor = reranker score >= related_min_relevance (0.5) when a reranker is configured, otherwise none (app convention): applied to the first look (`[Cn] nothing close…`, rule out without searching), to search results, and to parts (best 1.5k-char window). Prompts: read 2–3 best-matching parts to summarise a document; answer thoroughly. Evidence code moved to `turn/collection-evidence.ts`. Note: Gemma searched every document on its own even when the first look already covered them, which costs a model step each (about 4 s); the 'nothing close' marking should help rule out more cheaply.
+- 2026-10-16: the 0.5 floor (related_min_relevance) was wrong for Explore. Rerank scores against the full question topped out at 0.24 (first look) and 0.30 (parts), so every document was marked 'nothing close' and C1's contract passage (about 0.33 for 'contracts or safety contracts') was dropped: C1 was missed. Scores in that run: relevant 0.15–0.86, unrelated 0.035 or less. Floor is now max(0.05, rag_min_relevance). Lesson: calibrate reranker floors on question-to-passage scores, never borrow document-to-document ones.
+- 2026-10-16: last Explore round for now. Gemma ignored C1 (its passage was very likely in the first look and in the answer material) and read C2 part 5 twice. Added: the first look logged per document (`first look: C1 0.15 kept, …`); repeat reads turned away (and they don't trigger the note request, which now counts new reads); an evidence list in the answer step (documents and parts behind notes, passages and parts) with an instruction to account for each. Conclusion, agreed with the user: stop tuning Explore for gemma4-26B. Coverage questions on the local model are better served by Whole collection (see the Auto idea above). GLM handled Explore well with the simpler design.
+- 2026-10-16: Qwen 3.8 Flash-Next (local, larger) explored well: parallel calls, a search of each document on its own, 7 detailed notes, a good C2 answer in 296 s. It still missed C1: C1's best score for 'contract' was 0.051 and for a follow-up 0.041. Single-word queries score low (0.06–0.07 even in C2), and C1's contract material is thin. The floor no longer applies to the model's own search results (it sees every hit); only what is passed to the answer unasked (first look, seen passages, parts) is floored.
+- 2026-10-16: Explore scored relevance only against the message as typed, and the floor was max(0.05, rag_min_relevance) = 0.2. A conversational message ("can you check again…") scored ≤0.06, so the first look called every paper 'nothing close' (gemma answered without searching) and every part read was dropped from the answer (Qwen answered from notes alone). Fixes: if the first look keeps nothing it says so and rules nothing out; if no part read clears the floor, all are passed on, ranked; parts are scored against the message and the model's latest 6 distinct searches (`gathered.queries`, best score wins); own floor setting `collection_explore_min_relevance` (Admin → Collections, default 0.05), no longer tied to rag_min_relevance.
+- 2026-10-16: an Auto run chose excerpts for "which papers … talk about contracts? Summarize…" (small model, nonsense reason). The excerpts turn then (a) put the same C2 passages in twice, as [F1] (all-files RAG) and [C1] (collection), and (b) cited the paper's own reference numbers ("B. Meyer [7]") as web sources [7]–[12], which were junk from a web search on "contracts papers collection 2026". Fixes: no all-files block when collections are picked; file-block instruction says bracketed numbers inside excerpts are the documents' references, never to be cited; Auto prompt says "which documents discuss X" is explore even with "summarise". Not changed: an excerpts turn still web-searches in balanced mode with collections picked (existing design).
+- 2026-10-16 (idea, not done): web search in the collection modes. Today only Excerpts + Balanced/Thorough searches the web; Whole and Explore read only the collection. Assessment: not for Whole (one long call; tool steps would re-read the full prompt each time, and it blurs "what the collection says"). For Explore, possible as a per-turn opt-in ("also search the web"), never by default: weaker models (gemma) already stop before covering the collection and would spend steps on the web; web snippets muddy the per-document accounting and mix [N] with [C] citations (cf. the "Meyer [7]" mix-up); queries built from what the model read leak content, so it must be off in locked/confidential turns. Useful cases: following a paper's references, finding related work the collection doesn't cite — a second step after reading. Workaround today: ask the follow-up in Excerpts + Balanced. Revisit if that follow-up becomes a habit.
+- 2026-10-16 (idea, not done): read modes for a space's own resources. Gap: promoting a collection to a space loses Whole/Explore for its resources — a space chat can pick *other* collections in any mode, but its own tagged resources arrive only as per-turn space RAG ([F], i.e. Excerpts). Options: (A) make spaces pickable like collections in any chat — simple, but space resources leak outside the space, and picking a locked space in an unlocked chat would need a new lock trigger; (B, preferred) in a space chat the Read selector also covers "this space's resources": Excerpts = today's space RAG (default, unchanged); Whole/Explore replace the space RAG for that turn and read space resources + picked collections as one set (avoids the [F1]/[C1] duplication). No new lock risk (space chats follow the space lock). To settle for B: Auto costs a small-model call per message, so in spaces default to Excerpts, Whole/Explore per turn (Auto only when a collection is picked); Whole/Explore should still get the space memory block; "Summarize resources" (memory) and "Analyze in chat" (cached digests) overlap — share digests, offer Analyze in spaces; one [C] numbering across space resources and collections; large spaces (100+ resources) make Whole a long map-reduce — footer/Auto should account for size.
+- 2026-10-16: implemented option B (space read modes). Server: `documentSet(ctx)` (turn/context.ts) = [spaceId, ...collections] in a space chat, used by Whole (coverCollection) and Explore (collectionIndex); both get `spaceMemoryOnly` (space memory, no resource RAG). `collectionModeFor`: auto with nothing picked → excerpts (no classifier call); whole/explore with an empty document set → excerpts. runTurn enters the collection dispatch in any space chat. Cache key includes the mode for space whole/explore. Confidential left-out count includes the space's resources when whole/explore is asked. Client: api sends collectionMode in space chats; ChatInput `spaceResources` shows the Read row as "Read this space's resources" with no picks (Auto hidden, shown as Excerpts); "Analyze in chat" on a space's page (analyzeSpace → whole). Not done: the mode label still says "Whole collection" in a space; Auto choosing whole with picks in a space doesn't count the space's confidential resources in the footer.
+- 2026-10-17: resource type filter. `resourceType` (ResourceFilters.tsx): note → note, file with an http(s) origin → web, else file. `ResourceFilter.type`; `TypeChips` (hidden when only one kind exists) in the Resources view and in the new `TagResourcePicker` (space/collection "+ Tag resource": filter box, type chips, scrollable, stays open after each tag). Also: reloadFiles refreshes spaces (resource counts were stale after tagging, hiding the space Read row); spaces list shows resource count.
+- 2026-10-17: pins and read modes. `documentSet` now returns a `DocumentScope` ({ ids, pinned? }); `scopedFiles` (collection-coverage.ts) is the one query behind collectionDocs and collectionIndex, reading only the pinned resources of the chat's space when any are pinned. Pin checkboxes hidden on a collection's page; a tagged resource's name opens its Resources page (openResource). Confidential left-out count now uses `confidentialInScope` (same query, so pins narrow it); confidentialInCollections removed.
+- 2026-10-17: Explore web search implemented as a per-turn opt-in ("Also search the web", a checkbox beside the Explore chip, shown only while Explore is chosen and the turn is not locked; resets with the collection picks). `turn/collection-web.ts`: `web_search` tool (5 results/query, balanced search budget), every query screened by the egress guard (user text noted; parts read and passages seen tainted before each query; uncertain → user approval, clear → refused); results numbered [1]… in the answer prompt with "context the documents lack, never as what a document says" and the documents'-own-references rule; emitted as `sources`, stored as the turn's sources; citation normaliser on when web results exist. Server drops `exploreWeb` when locked. "+ Tag resource" label translated.
+- 2026-10-17: decision — kept as options only, not to be built for now: Auto preferring Whole on local models for small collections; per-call usage logging; an "include this space's resources" toggle when a collection is picked in a space; renaming "Whole collection" to something neutral. Further testing (draft review, Auto choices, browser/phone checks, local token counts, cached rerun cost) left to use on the live instance.
+- 2026-10-17: reference-number clash fixed at the source. A faithful quote of "design-by-contract [7]" from C2 linked the paper's reference to web result 7 (jContractor) in an Explore+web answer; the prompt rule cannot stop a verbatim quote. `asDocumentReferences` (shared/citations.ts) rewrites documents' numeric references to "(ref. 7)" before the model sees them: in every file/collection excerpt block (renderFileBlock, space RAG labelFileChunk) and in Explore's answer material (notes, passages, parts, evidence; not the web block). [C1]-style labels untouched. Whole collection (no web sources) not changed.
+
+---
+
+## 7. Open Knowledge Format (researched 2026-10-17)
+
+> **Status (2026-10-18): steps 1–3 of §7.4 implemented, uncommitted, not yet tried in a browser.** See [§7.5](#75-implementation-notes-2026-10-18). Decisions from the user are marked *(user)*.
+
+### 7.1 What OKF is
+
+- Published by Google Cloud in June 2026 in `GoogleCloudPlatform/knowledge-catalog/okf` (`SPEC.md`, v0.2). The repo says it is "not an official Google product".
+- It comes from an enterprise data catalog, so its examples are tables, metrics, APIs and playbooks.
+- **Bundle:** a directory of `.md` files with YAML frontmatter. A concept's ID is its path. The only required field is `type`, free text with no registry. `title`, `description`, `resource` and `tags` are recommended.
+- **Links:** plain markdown links (`/tables/x.md`). They are untyped, and broken links are allowed ("not-yet-written knowledge").
+- **Provenance:**
+  - `sources[]` entries have a stable `id`, and claims cite them as keyed footnotes (`[^id]`).
+  - The keys are deliberately not positional, "because agents constantly rewrite these documents".
+- **Trust:**
+  - `generated {by, at}` and `verified [{by, at}]`.
+  - Actors are written `model/ver`, `human:id` or `process:id`.
+  - Tiers: unverified → machine-confirmed → human-reviewed.
+- **Lifecycle:** `status` (draft | stable | deprecated) and `stale_after`.
+- **Reserved files:** `index.md`, a listing for progressive disclosure, and `log.md`, a dated change log.
+- Attested computations are also in the spec. They don't apply to Queriocity.
+- **Premise:** a corpus "is continuously written and maintained by agents". This is Karpathy's *LLM Wiki* pattern (April 2026) turned into a format: curated, linked concept pages are compiled once instead of re-derived from raw chunks on every query.
+- OKF's own docs say it "does not replace retrieval". The "RAG vs OKF" framing is really *compiled notes plus RAG*.
+
+### 7.2 Mapping to Queriocity
+
+| OKF | Queriocity | Gap |
+|---|---|---|
+| concept + frontmatter | note (`kind='note'`) | frontmatter only on export |
+| `title`, `description`, `tags` | title, `summary`, user tags | none |
+| links | `[[wikilinks]]` resolved to ids | syntax only |
+| `sources[]` + keyed footnotes | positional `[n]` + source list (§2.7) | ids, on export only |
+| provenance | `derivedFrom`, chat of origin, digests, extracts | not shown as provenance |
+| `generated` / `verified` | **none**: every note looks hand-written | new |
+| `status`, `stale_after` | none | new |
+| `index.md` / `log.md` | Explore acts as a live index | export only |
+| bundle (git/zip) | Obsidian export (`obsidian-export.ts`) | frontmatter mapping |
+
+About 80% is already modelled. OKF would add a serialisation plus trust and lifecycle fields.
+
+### 7.3 Assessment
+
+- **Merging OKF with notes does not "mess up OKF".** The format is minimally opinionated, and a note exported as `type: Note` with tags, sources and `generated` conforms.
+- **The tension is on Queriocity's side.**
+  - Notes are "text you own, kept exactly as written", and AI output so far is a suggestion until accepted (link suggestions, split, topic tags).
+  - Agent-written notes also compound errors: a hallucinated claim is read back as truth by Notes first.
+  - The gemma4-26B Explore runs (§6) show what local models produce unsupervised.
+- **Not recommended:**
+  - OKF as internal storage (the DB stays the source of truth).
+  - User-facing `type`s (a second taxonomy).
+  - Keyed footnotes in the editor (undoes the §2.7 editability choice; convert on export only).
+
+### 7.4 Recommendation
+
+*(user)* The agents are both Queriocity's own researcher and external tools. Agents may write notes if they are clearly marked.
+
+1. **Trust and provenance on notes.** This is the prerequisite for the steps below.
+   - Fields on `uploaded_files`: `generated_by`, `generated_at`, `verified_by`, `verified_at`, `status`.
+   - A badge in the list and detail views, and a *Mark reviewed* action. An edit by the user counts as a review.
+   - Backfill as model-generated where `origin_*` or `derivedFrom` shows it. Everything else becomes "unknown", with no guessing.
+2. **Agent-written notes (LLM Wiki), under rules:**
+   - An agent's note starts as `draft`/unverified, with `generated_by` set to the model label.
+   - Claims must cite `[C…]`/`[n]`. A note without sources is refused.
+   - **An agent never overwrites a human-written or reviewed note.** It proposes a diff or adds a new linked note instead.
+   - An agent may update its own unreviewed notes. Each change goes into a per-note change log (the OKF `log.md` idea), so it can be undone.
+   - Notes first labels the trust tier in the prompt and ranks reviewed notes first.
+   - Locked spaces and confidential content use local models only.
+   - Entry points: *Compile collection into notes* (whole collection → concept notes plus an overview, reusing the split format), and an opt-in `write_note` tool in Explore.
+3. **OKF-compatible export for external agents.**
+   - Extend the Obsidian export with: a derived `type` (Note / Document / Web page), `description`, `tags`, `resource`, `sources` with ids, `generated`, `verified` and `status`.
+   - Add an `index.md` per folder and an optional md-link mode.
+   - Obsidian ignores unknown frontmatter, so one zip serves both.
+   - Later, not now: a read-only MCP endpoint. It needs its own auth and an egress review.
+4. **Maybe later:** `stale_after` for web-derived notes, paired with Monitors.
+
+**Order:** trust fields → recipes (§8) → agent-written notes → export. The recipes and the export are independent of each other.
+
+**Open points:**
+- Is per-note change history a new table, or OKF-style log text?
+- Does *Mark reviewed* also cover files and pages, or notes only?
+- Staleness rules.
+
+### 7.5 Implementation notes (2026-10-18)
+
+*(user)* Steps 1–3 were built together. Backfill is manual. *Mark reviewed* applies to notes only. Both entry points of step 2 were built.
+
+- **Step 1: trust.**
+  - Columns `uploaded_files.generated_by` (`human` or a model label; null = unknown), `verified_at`, `status` (null = stable). Shared logic is in `shared/note-trust.ts` (`noteTrust`: yours / reviewed / unreviewed / unknown). Server-side handling is `trustAtCreation` / `trustUpdate` in `notes.ts`.
+  - Notes are marked model-written when they come from: an answer (with the answer's model label), a transform, the parts and overview of a split, and Explore's `save_note`. Everything else defaults to the user, e.g. the topic map's overview note, which holds only links.
+  - Deviations from §7.4:
+    - Editing a note does **not** count as a review: a fixed typo is not a checked claim. Review is explicit, via *Mark reviewed* or the checkbox when saving an answer.
+    - Notes first does not rank reviewed notes first, which would override relevance. Instead it labels the unvouched ones (`trustInstruction` in `files/note-trust.ts`) and drops outdated notes.
+  - *I wrote this* or *A model wrote this* settles only a note of unknown authorship; the model one records `generated_by = model` (which model is unknown).
+  - UI: `NoteTrust.tsx` (list badge plus detail section).
+- **Step 2: agent-written notes.**
+  - `files/agent-notes.ts`: a note is refused without a `[C…]` citation. Cited documents are listed under Sources. A new note is a model draft, and is confidential in a locked turn.
+  - An agent rewrites only its own unreviewed note of the same title, and records a revision first. Beside a user's or a reviewed note it writes or reworks `Title (draft)`, which links to it.
+  - Revisions: `note_revisions` table (newest 10 per note), `GET /files/:id/revisions`, `POST …/restore` (keeps the current text as a version), `NoteRevisions.tsx`.
+  - Explore: the *Save notes* opt-in (`exploreNotes`, plumbed like `exploreWeb`, but allowed in locked turns). `turn/collection-notes.ts` provides the `save_note` tool. The step limit doubles. A `saved_notes` event lists the notes under the answer. `linkNotesToAnswer` sets the chat and message of origin after storing, because a new chat has no session row while the turn runs (found in testing).
+  - *Compile into notes* (collection and space pages) opens a new chat in Explore with *Save notes* on, and a prompt put into the message box (ChatInput `seed`). Deviation: this reuses Explore rather than whole-collection plus the split format, so there is one mechanism and nothing new to review in a dialog.
+- **Step 3: OKF export.**
+  - `files/okf-export.ts`, plus an `okf` option in `exportVault` (`?okf=1`, a checkbox in Settings). It writes:
+    - `type`, `title`, `description`, `resource`, `sources` keyed by citation marker (a library document points at its exported file), `generated` / `verified` as actors `human:<name|owner>` / `queriocity/<model>`, and `status`;
+    - bundle-absolute md links, URL-encoded;
+    - footnote citations (`footnoteCitations` in `shared/note-citations.ts`);
+    - an `index.md` per folder, with `okf_version` at the root.
+  - `index` and `log` are reserved file names. The MIME type moves to `mime_type`. Obsidian keys stay as extensions.
+  - Correction to §7.4: one zip does not serve both formats equally. Obsidian follows `/Notes/…` md links less well, hence the checkbox.
+  - No `log.md` (there's no history to draw on).
+- **To check:**
+  - In a browser at phone width: the trust section, the list badge, the Save notes checkbox, the versions list, and the Compile buttons.
+  - Whether gemma-class local models call `save_note` with usable citations. Expect thin notes, per §6.
+  - Found in use (deepseek-v4.1-flash, 2026-10-18): after reading four parts at once, the model wrote text at the note-only step, which ended exploring at step 5 with nothing noted or saved; the answer then wrote the notes out and called them saved. Fix: `saveFindings` (a pass offering only `save_note` over the reads and notes) runs whenever saving was on and nothing was saved, and the answer is told plainly when none were.
+  - Underlying cause, investigated: (1) `compactReads` kept only the latest 2 reads overall, so of 4 parts read in one step, 2 were replaced by "[Part read earlier; what mattered is in your notes.]" before any note existed — the model saw notes "(none yet)" beside that claim; now the latest step's reads are always kept. (2) `NOTE_NOW` spoke of one part; now "once for each part you just read", and warns that text ends the exploration. (3) Text a model ends exploring with was discarded; findings (over 40 chars) now reach the answer and the saving pass. (4) With saving on, the instruction asks to cover every document when the user asks for notes on every document — EXPLORE_SYSTEM's "be targeted" otherwise wins. Not reproduced against deepseek: which of these made it stop is unconfirmed.
+  - Rerun (2026-10-19): two parts read, the same stop at the note step — so not `compactReads`; deepseek ignores a tool offered but not forced. The saving pass saved 7 notes, all from C1 (only C1 was read in full), and the answer rewrote 16 "notes" and claimed all four documents. Fixes: (1) saving on, a stop before the step limit with any document unread gets one `continueNudge` naming the unread documents, and the loop resumes with the remaining steps; a second stop ends it (first keyed on closing text over 40 chars, which never fired: the next rerun still stopped at step 5, apparently with a short or empty reply) — chosen over `toolChoice: 'required'`, which local servers may not honour. (2) `savedNotesBlock` lists each saved note with the labels it cites and the documents no note cites (computed, not left to the model), and tells the answer not to write notes out again. (3) Saved notes link each other with `[[title]]`; forward links resolve via `resolveDangling`. (4) `research_max_tokens` admin setting (Admin → Context), defaulting to `RESEARCH_MAX_TOKENS`, read per call (`getAppSettingSync`).
+  - Later (2026-10-19): notes are concept notes (`NOTE_STYLE`: explain the concept in general terms, then how the documents use it; never "the study"); with web on, `[n]` web results are cited and listed beside the documents (`citedWeb`, renumbered; still ≥1 document). *Save notes from this document* (resource page) opens Explore over one resource with no collection (`documentIds` → `DocumentScope.files`, owner-checked, in turnLock and the cache key). Mark: `agent_note_documents` (note ↔ cited document, cascade on both) → `notesSavedFrom` on the resource page; derived, so deleting the notes clears it, and a rerun asks first. Notes saved before the table existed are not marked.
+  - DeepSeek rerun (2026-10-19, 4 papers, 34 parts): read nearly everything and saved 15 good cross-document concept notes, but saved them all at the end (steps 33–40, ignoring "save as you go") and hit the 40-step limit; C4's own concepts (QRN, the HARA critique) were noted but never saved. 673k input / 36k output tokens, 361 s. Reranker scores all ≈0 for "go through every document". Fixes: (1) the saving pass also runs at the step limit, told the titles already saved and not to reuse them (`alreadySavedBlock`); (2) Save notes' step limit = max(2 × setting, min(100, parts + 2 per document + 10)) (`exploreSteps`, `partCount`); (3) no first-look search when saving notes (`firstLook(…, { search: false })` still sets the query and floor for ranking parts); (4) the progress log scrolls within 40vh. Found: `collection-agent.test.ts` passed only in the full suite (another file turned resource summaries off; a summary call took a scripted reply) — the file now sets it.
+  - Edited model notes (2026-10-19, user's request): `uploaded_files.edited_at`, set when the owner's PATCH (`NoteInput.edited`, the editor) changes the text of a note whose author is not `human`; the model's version is kept as a revision (actor `human`; revisions moved to `note-revisions.ts` to avoid an import cycle). Before this, editor saves kept no revision, so edits could not have been derived from history. Authorship stays single (`generated_by`); an edit is not a review, but the editor offers *I have reviewed the whole note* on an unreviewed note. Notes first names edited, unreviewed notes in a separate, milder line. OKF: `edited: {by: human:<owner>, at}` as an extension key — checked in SPEC §4.1 ("Producers MAY include any additional keys"; consumers must not reject them, §11); `generated` takes one actor, `verified` a list. `generated.at` now follows §5.2 ("the content's last meaningful change"): for a model's note the newest kept version (every text replacement keeps one), else creation; for the owner's notes, which keep no versions, `updated_at` — so a retag or rename counts there.
+  - Whether 2× the step limit is enough for a compile of a large collection.
+  - OKF ships no validator ("no required tooling", §1). `test-support/okf-conformance.ts` checks §11 on a full export in `files-tags.test.ts`; left: opening a bundle in the reference agent's `visualize`.
+
+**Sources:** [OKF SPEC.md](https://github.com/GoogleCloudPlatform/knowledge-catalog/tree/main/okf), [openknowledgeformat.com](https://openknowledgeformat.com/), [MarkTechPost](https://www.marktechpost.com/2026/06/16/google-cloud-introduces-open-knowledge-format-okf-a-vendor-neutral-markdown-spec-for-giving-ai-agents-curated-context/), [GitBook: what is OKF](https://www.gitbook.com/blog/what-is-okf-open-knowledge-format), [OKF + RAG](https://medium.com/@ravishkhullar/okf-rag-the-ultimate-ai-agent-architecture-26b9ceed44f1), [LLM Wiki vs RAG (Particula)](https://particula.tech/blog/karpathy-llm-wiki-compiled-knowledge-vs-rag). The Towards AI article was paywalled (403), so it was not read.
+
+---
+
+## 8. Agent Skills and recipes (researched 2026-10-17)
+
+> **Status: recipes step (a) implemented, uncommitted (§8.6); step (b) not started.**
+
+### 8.1 What skills are
+
+- **Format:** a folder with `SKILL.md`, spec at agentskills.io.
+  - Frontmatter: `name` (≤64 chars, kebab-case) and `description` (≤1024 chars, covering what the skill does *and when to use it*).
+  - Optional folders: `scripts/`, `references/`, `assets/`.
+- **Progressive disclosure:**
+  - The name and description of every skill (about 100 tokens each) are always in context.
+  - The body (under 5k tokens) loads when the **model** decides the skill applies.
+  - Resources load on demand.
+- **Supported by** Claude Code and claude.ai, Codex CLI, Gemini CLI, Cursor, Copilot and others. Skills are built for agents with a filesystem, code execution and many tools.
+- **Security is the open problem:**
+  - A January 2026 supply-chain campaign compromised more than 1,184 marketplace skills.
+  - About 26% of community skills had vulnerabilities.
+  - OWASP's draft Agentic Skills Top 10 maps skills to indirect prompt injection and supply-chain risk.
+
+### 8.2 Fit with Queriocity
+
+**Already skill-like:**
+- Prompt templates and Prompt Studio (`custom_templates`) are user-invoked recipes with a mode. `collection-report` even sets the read mode.
+- *About you* holds standing writing preferences.
+- Always-keep space memories hold standing instructions.
+- Pinned space resources and *attach note in full* add reference text.
+- The attached draft's card (`collection-extracts.ts`) reads a collection against a draft.
+
+**Does not fit:**
+- Scripts: there is no sandbox, and the pipelines are fixed by design.
+- Model-invoked selection: local models chose unreliably in Auto, and gemma ignored `toolChoice` (§6).
+- Importing community skills: most need tools Queriocity lacks, and they are an injection vector next to the egress guard.
+
+### 8.3 Use case: reports in a collection's style
+
+1. **Extract the style.** Run a whole-collection analysis of structure, tone, terminology and citation habits. It needs **full text**: §6 found full text better on style than digests. The result is saved as a style-guide note.
+2. **Pick exemplars.** Include 1–2 verbatim exemplar reports or sections. Models imitate examples much better than they follow abstract style rules.
+3. **Write.** The style guide goes in as instructions, plus the exemplars, the topic, and normal research.
+
+All three steps can be done by hand today (attach the note, pick the collection, type the request). What is missing is packaging, and putting the guide in the system prompt rather than mixing it in as data.
+
+### 8.4 Recommendation: recipes, not a skills system
+
+*(user)* Scope: writing style and reusable procedures. No SKILL.md interop for now.
+
+- **Recipe** = a template + **instruction notes** (a style guide or procedure) + **exemplar resources** + defaults (mode, read mode, collections, web on or off).
+- **Instruction notes** go into a delimited system-prompt block **only when the user picks the recipe**, never via RAG. A retrieved note stays data, never an instruction.
+- **Writing-style recipe:**
+  - *Create from collection* in Prompt Studio runs step 1 and saves the style guide as a model-written, unreviewed note (§7.4).
+  - The user picks the exemplars.
+- **Procedure recipe** (a literature review or fact-check, for example): an instruction note with steps. The steps are prompt guidance only, with no execution and no change to the pipelines.
+- The user chooses the recipe. The model doesn't select one from its description.
+- **Where §7 and §8 meet:** an instruction note is OKF `type: Playbook`, so trust marking matters most here. A model-written style guide should be reviewed before it steers every report.
+
+**Open points:**
+- Exemplar size: full text when it fits the model's room, otherwise the best-matching parts (`collection-parts.ts`)?
+- How recipes combine with *About you* and space memory when they conflict (the recipe should probably win for that turn).
+- Can recipes be used in Monitors?
+- ~~SKILL.md export/import later~~ — dropped (user, 2026-10-19): recipes stay in the app.
+
+### 8.5 Recipes in detail
+
+**A template today produces only message text.** It has a name, a `{{placeholder}}` prompt and a suggested mode (`custom_templates`). Built-ins can also set `wholeCollection` (`client/lib/templates.ts`). After *Use template* only the assembled message remains.
+
+**A recipe keeps acting during the turn:**
+
+| Part | What it is | Where it goes |
+|---|---|---|
+| Instructions | 1+ notes (style guide, procedure) | System prompt, delimited "Instructions you chose" block |
+| Examples | 1–2 resources to imitate | Separate "Examples" block, verbatim |
+| Settings | mode, read mode, collections, web on/off, maybe model | Pre-filled in the chat input |
+
+Placement matters:
+- In the system prompt, instructions act as standing rules. Pasted into the message, they are easy for the model to lose.
+- A note acts as an instruction **only** through a picked recipe that names it, never when retrieval returns it. This keeps a bad or injected note from steering answers.
+
+**Example 1: report in house style.**
+- Setup:
+  1. On a collection (e.g. *Annual reports 2022–2025*), run *Create recipe from collection*.
+  2. A full-text whole-collection run describes the reports' structure, tone, headings, length, terminology and citation habits.
+  3. The description is saved as the note "Style: annual reports", model-written and unreviewed (§7.4). The user corrects it and clicks *Mark reviewed* (an edit alone is not a review, §7.5).
+  4. The user picks *Report 2024* as the example.
+- Recipe:
+  ```
+  Prompt:        Write a report on {{topic}} covering {{period}}. Audience: {{audience}}.
+  Instructions:  [[Style: annual reports]]
+  Examples:      Report 2024 (full text if it fits, else best-matching parts)
+  Settings:      thorough · web on · collection: Project notes Q3 (Excerpts)
+  ```
+- At run time:
+  - The example gives the **form**. The collection and the web give the **facts**.
+  - The result reads like the earlier reports but is about the new topic.
+
+**Example 2: fact-check procedure.**
+- The instruction note "Procedure: fact-check" holds the steps:
+  1. Restate the claim as one testable sentence.
+  2. Find the original source.
+  3. Find one independent confirmation and one contradiction.
+  4. Give a verdict (supported / disputed / unsupported / unclear) with a confidence.
+  5. End with a table: source · what it says · date · independent?
+- The recipe is `Fact-check: {{claim}}`, with no examples, balanced, web on.
+- The pipeline is unchanged. The steps shape only the reasoning and the layout: a "skill" without scripts.
+- A literature review works the same way, with a procedure note, Explore and a collection.
+
+**Integration into templates:**
+- **Data.**
+  - New columns on `custom_templates`: `instruction_note_ids` (JSON), `example_file_ids` (JSON), and `settings` (JSON: read mode, collection ids, web).
+  - Empty columns mean a plain template, so no migration of existing rows is needed.
+- **Prompt Studio.**
+  - A section *Instructions & examples* holds a note picker (reuse `LinkPicker`), a resource picker (reuse `TagResourcePicker`), and the settings.
+  - ▶ Run tests the whole recipe before it is saved.
+- **Picker.**
+  - Recipes are listed under *Custom* with a badge.
+  - Choosing one fills in the message and sets the chat input's state, as `collection-report` already does.
+- **Server.**
+  - The request carries `recipeId`. `turn/prepare.ts` loads the notes and examples, checks ownership, and adds the two blocks.
+  - Notes are referenced by id, so edits to a style note apply on the next run.
+- **Chat input.** A removable chip shows the active recipe, for example "Recipe: Project report". Like collection picks, it clears on a new chat.
+
+**To decide:**
+- Does a recipe apply per turn, or per chat until the chip is removed? The leaning is per chat, so that follow-ups such as "shorten section 2" keep the style.
+- Precedence: does the recipe win over *About you* and space memory for its turn?
+- Confidential examples: they lock the chat, as attaching them does.
+- Long examples: fall back to the best-matching parts (`collection-parts.ts`), as Explore does.
+
+### 8.6 Implementation notes (step a, 2026-10-18)
+
+*(user)* Recommendations accepted: (a) the recipe itself first, (b) *Create recipe from collection* next. The recipe applies **per chat while the chip is shown**; on a conflict the recipe wins over About you and space memory; unreviewed instruction notes warn, not block; no Monitors, no SKILL.md.
+
+Status: steps (a) and (b) implemented, uncommitted, not yet tried in a browser.
+
+- **Data:** `custom_templates.instruction_note_ids`, `example_file_ids`, `settings` (JSON; null on a plain template). Limits in `shared/recipes.ts`: 3 notes, 2 examples.
+- **Route** (`routes/templates.ts`): returns `instructions [{id,title,trust}]`, `examples [{id,title}]`, `settings`; resources deleted or not the user's drop out on read. POST/PATCH return the full template.
+- **Request:** the client sends `recipe {name, instructionNoteIds, exampleFileIds}` on every message while the chip is shown, not a template id — so ▶ Run in the Studio can try an unsaved recipe. The server checks ownership; the ids join `turnLock`'s file ids, so a confidential part locks the chat (no confirm dialog, unlike picking a confidential collection).
+- **Prompt** (`lib/recipes.ts`): instructions only from notes; examples from notes (body) or files (joined chunks). Shares of the chat model's room: 15% instructions, 30% examples, split evenly. **Deviation:** a long example keeps its *opening*, not the best-matching parts — for form, the opening shows structure better than topical matches.
+- **Placement:** `additionalInstructions(ctx)` / `withInstructions(ctx)` in `turn/context.ts` join the custom prompt and the recipe for every mode (flash, balanced, thorough writer, whole collection, Explore's answer). The thorough researcher gets the instructions without the examples. The cache key includes the recipe text.
+- **Client:** `RecipeParts` in Prompt Studio (reuses `LinkPicker`, now with `notesOnly`); recipe badge in the picker; `RecipeChip` in `ChatInput`; state in `App`, cleared with the collection picks on a new or other chat.
+- **To check in use:** phone width of the Studio section and chip; whether gemma follows a style guide plus a long example; whether 30% for examples crowds out sources on small-context models.
+- **Step (b), 2026-10-19:** *Create recipe* on a collection's page = *Analyze in chat* (Whole) + a seeded style-guide prompt (`collection.stylePrompt`). Deviation from §8.5: no special server pass and no one-click path. Saving the answer as a note offers *Style: collection* as its title (the question equals the style prompt and the chat has collections picked); the note's page has **New recipe with this note**, which opens Prompt Studio with it as instructions (`PromptStudio seed`). An icon on every answer was tried first and dropped (user's call): a rare action cluttering every answer, and the note page is where the guide is reviewed anyway. Examples are still picked by hand. Studio layout: recipe section full width below prompt | output, in three columns (instructions, examples, collections). Not yet tried in a browser.
+- **Typed instructions, 2026-10-19** (user's request): `custom_templates.instruction_text` (≤4000 chars, `MAX_INSTRUCTION_TEXT`), sent as `recipe.instructionText`, placed before the instruction notes and sharing their 15% of the room. Enough on its own to make a template a recipe (`isRecipe`). No trust warning: the user typed it. Examples stay notes/resources only: an example helps only as a real, full-length document.
+
+**Sources:** [Agent Skills specification](https://agentskills.io/specification), [arXiv 2604.02837](https://arxiv.org/pdf/2604.02837), [arXiv 2601.10338](https://arxiv.org/pdf/2601.10338v1), [OWASP Agentic Skills Top 10 v0.5](https://owasp.org/www-project-agentic-skills-top-10/docs/OWASP-Agentic-Skills-Top10-v0.5.pdf), [Agent skills need a trust layer](https://www.antoinebuteau.com/agent-skills-need-a-trust-layer/).
+
+---
+
+## 9. Chat titles (implemented 2026-10-19)
+
+Status: implemented and committed.
+
+- **Free title** (`lib/chat-title.ts`): the first question, with filler openings and attached text removed, prefixed with what the chat reads (document → collections → recipe; an attached resource only for a question under three words), cut at a word within 60 characters.
+- **Model title:** a title that was cut or is under three words is marked (`chat_sessions.auto_title_scope` = the prefix). After the answer the client calls `POST /chat/:id/title`; the small model names the chat from the first question and the start of the answer, keeping the prefix. Once only; a rename clears the mark, and a rename during the call wins. Admin: *Search → Chat titles by the small model*.
+- **Caveats:**
+  - Locked chats use the small model too, as query reformulation and Auto mode already do. That is local only if the configured small model is — see §11.
+  - Prompt templates are not recognised as such: a long template prompt gets a model title because it is cut; a short one keeps its text.
+  - Existing chats keep their titles.
+  - The small model may still answer in the wrong language or with quotes; `cleanTitle` strips quotes, markup and a "Title:" label only.
+
+---
+
+## 10. Tags that grow organically (implemented 2026-10-20)
+
+Status: implemented and committed; suggestions and *Tidy tags* tried with real models.
+
+- **Decision: no ontology.** Tags grow from the user's own library and are reorganised now and then; nothing is seeded or imported. General vocabularies (LCSH, UDC, Wikidata) and domain ones (ACM CCS, MeSH, arXiv categories) are deep, mostly English while tags follow the document's language, tempt tagging into empty branches, and have varying licences. Personal knowledge tools (Zettelkasten, Obsidian) favour emergent tags plus refactoring, which is what the pieces below support. A pasted "starter tree" stays possible later.
+- **Decision: no tag aliases** (`ml` = `machine-learning`, SKOS altLabel). Merging by rename covers it with less model and UI.
+- **Suggestions prefer existing tags** (`lib/files/tag-suggestions.ts`). The summariser's topics never see the user's tags, so each topic is mapped at read time: same path, then a tag's last segment (`roses` → `plants/roses`, most used wins on a tie), then embedding cosine ≥ *Tag match similarity*. Tags shared by similar resources (`related.ts`) join them under *Your tags*. Phrase vectors are cached in memory per embedding model; without embeddings matching falls back to names.
+- **New tags are placed:** a topic between *Tag placement similarity* and the match cutoff goes under its nearest tag if that has sub-tags, else beside it (`tulips` near `plants/roses` → `plants/tulips`); otherwise top level. Only the placed form is offered, not the bare topic too, to keep the list short.
+- **Move under…** in the tag tree is a rename to `parent/leaf`, so sub-tags follow and an existing target merges.
+- **Tidy tags** (`lib/files/tag-tidy.ts`): the small model sees the tag tree with counts plus embedding-similar pairs as hints and proposes up to 15 `old -> new` renames; the user ticks which to apply. A proposal touching a tag an earlier one moves or creates is dropped, so a second run may find more.
+- **Both cutoffs depend on the embedding model** (defaults 0.8 and 0.6 are guesses for one-to-three-word phrases): Admin → *Tag match similarity* / *Tag placement similarity*, calibrated from the `[tags] topic …` log lines, which give every topic's nearest tag and score.
+- **Found on the way:** the confirm dialog was cancelled unseen when opened from a field — by the mouseup of the click that blurred it, and in Firefox by the Enter that submitted it (Firefox presses a focused button on keypress). The backdrop now cancels only on a press that began there, and Cancel takes focus a tick late.
+
+---
+
+## 11. Future
+
+Not planned yet; recorded so they are not lost.
+
+- **Model configuration and trust in the admin settings.** Models (chat, small, thinking, embed, cloud catalogue) are configured today by env vars plus the cloud catalogue. Wanted: configuration in the admin settings, and an explicit per-model mark of which models are *trusted* for confidential resources and locked chats. Today a locked turn excludes cloud catalogue models but trusts every role model (small included) as local, whatever it points at.
+- **Per-document loop for *Compile into notes*.** Explore each document in turn, with its own step budget, saving its notes before moving on, instead of one loop over the whole collection. Would stop late documents from losing out to the step limit, at the cost of cross-document notes (each pass sees one document). Less pressing since the Save-notes step limit scales with the collection and a saving pass runs at the limit (§7.5); revisit if late documents are still under-covered.
+- **Cache app settings in-process.** `getAppSetting` hits SQLite on every call, several times per chat turn (budgets, thresholds, toggles). An in-process cache invalidated by `setAppSetting` would remove those reads. Skipped in the 2026-10 review: measure first — with SQLite in-process and primary-key lookups, it may well be negligible.
+
+---
+
+## 12. Learning from feedback (WikiSkill) (started 2026-11-19)
+
+Goal: improve research quality over time by evolving *skills* (procedural prompt text) from
+recorded experience, following WikiSkill (Tang et al., arXiv 2608.27454; reference implementation
+in Python at github.com/kenhuangus/wikiskill). Step 1 below is built; the rest waits for data.
+
+### 12.1 The method in brief
+
+Three layers: immutable **raw traces**, a **wiki** of consolidated failure/success patterns that is
+never rolled back, and **skills** injected into the agent prompt. Each iteration: run the agent
+on training tasks → a *Wiki Maintainer* turns traces into pattern pages → a *Skill Proposer*
+(ReAct, reads wiki + traces) proposes one skill edit → the edit is kept only if the validation
+score strictly improves, else the skills (not the wiki) roll back. On SealQA (web search, closest to
+Queriocity) it gained 7–17 points over no skills across five models, with only 16 train / 10 val
+questions; skills evolved on one model transferred to others.
+
+### 12.2 Why not as published
+
+- It needs ground truth and a scorer for gating. Queriocity's questions are open-ended.
+- Live A/B gating is out: the user base is a household; a 10-point difference needs a few hundred
+  ratings per arm.
+- 10 validation questions → one question moves the score 10 points; the paper averages 3 runs.
+- **Persistent prompt injection.** Traces hold fetched web content; maintainer → proposer → system
+  prompt would make a one-turn injection permanent and bypass the egress guard. Evolved skills must
+  never be applied automatically: a person reviews the diff.
+- The paper injects every skill (no retrieval) and tests one benchmark at a time. Queriocity's
+  questions are heterogeneous; whether skills still help there is an open question (§12.5).
+
+### 12.3 Built: feedback collection and eval harness (step 1)
+
+- **Opt-in setting** `researchFeedback` (off for everyone). When on, answers get 👍/👎; 👎 opens
+  reason chips (`shared/feedback.ts`: wrong, outdated, badCitations, incomplete, offTopic,
+  tooLong) and an optional comment; 👍 offers the comment only.
+- **Traces** (`lib/feedback.ts`, `TraceRecorder`) wrap the turn's sink and record progress steps
+  (queries, pages read) and kept events (sources with 300-char snippets, engine warnings, model
+  errors), plus question, answer, mode and model. Stored gzipped in `research_traces`. Not recorded
+  for locked or ephemeral turns, nor cached replays.
+- **Implicit signals**: a retry marks the replaced answer `regenerated` (it and its trace are kept —
+  the failure example); a note saved from an answer is read from `uploaded_files.origin_message_id`
+  at query time. Copy and follow-up corrections are not captured yet.
+- **Storage**: main DB, migration 3 → 4. Keyed by message id with *no* foreign key on it (a retry
+  deletes the answer row); `session_id` cascades, so deleting the chat or the user removes both.
+  Deleting a turn explicitly removes its feedback and trace.
+- **Retention**: unrated traces pruned after 30 days (`TRACE_RETENTION_DAYS`, every 5-min tick);
+  any signal (rating, reason, comment, retry, saved note) keeps one indefinitely. Estimated tens of
+  MB a year at household volume — measure with
+  `SELECT count(*), sum(length(trace)) FROM research_traces`.
+- **Eval harness**: `bun run scripts/research-eval.ts` (see its header for flags) runs the real
+  turn pipeline headless over `scripts/eval/research-questions.jsonl` (22 seed questions in
+  categories control / lookup / multihop). Scores: LLM judge (chat model), `contains` match,
+  citation validity, search queries, pages read, latency; overall, per category and per run.
+  Traces go to `eval-results/<time>/traces/` in the production trace shape. In-memory DB by
+  default (admin search settings at defaults); `--db` a *copy* of production for your settings.
+
+### 12.4 Next steps (when data exists)
+
+1. **Measure noise**: `--runs 3` on the current prompts. If run-to-run spread ≥ the gains hoped for,
+   add questions before anything else. Grow the set from 👎 traces: an admin labels the right
+   answer, and the trace becomes an eval item (silver labels; a 👍 answer can serve as a reference
+   for a pairwise judge).
+2. **Offline evolution loop** (script, not server): port the loop from the reference
+   implementation (`orchestrator.py`, `agents.py`, `prompts.py`) to TypeScript, or drive the Python
+   one with an InferenceAgent that calls this pipeline. Wiki and skills as files in a dev directory.
+   Inputs: eval traces plus opted-in production traces with feedback (stratified ≤5 failing +
+   ≤3 passing, as in the paper). Proposer/maintainer may run on a cloud model — production traces
+   then leave the server, so only with the users' consent.
+3. **Ship a skill as reviewed config**: an admin setting holding markdown appended to the researcher
+   prompt (`SYSTEM_PROMPTS` in `lib/researcher.ts`), the same way a recipe's instructions block is.
+   Record the skill version in each trace so feedback can be compared across versions.
+
+### 12.5 Open question: heterogeneous tasks
+
+Expectation: one global skill set accumulates rules that conflict across question types. Likely
+fix: keep the wiki global, give each skill a description and task cluster (factual lookup, recent
+news, comparison, how-to, own documents) and load only matching skills — progressive disclosure, as
+in Claude skills. The eval's `category` field exists to test exactly this: compare per-category
+scores with and without each skill.
+
