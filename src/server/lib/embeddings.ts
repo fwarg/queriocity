@@ -1,6 +1,6 @@
 import { embed, embedMany } from 'ai'
 import { getEmbeddingModel, modelTarget, targetLabel, EMBED_BATCH_CHARS, EMBED_MAX_INPUT_CHARS } from './llm.ts'
-import { timed } from './log.ts'
+import { timed, log } from './log.ts'
 
 
 /** How much of one string becomes one vector — a *quality* bound, see llm.ts.
@@ -31,7 +31,7 @@ function bound(text: string, max = EMBED_MAX_CHARS): string {
   if (clean.length <= max) return clean
   if (!warnedTruncation) {
     warnedTruncation = true
-    console.warn(`  [embed] input of ${clean.length} chars truncated to ${max} (EMBED_MAX_INPUT_CHARS). Expected for a query carrying a large attachment — a shorter query embeds to a sharper vector. If it fires for stored chunks, raise it.`)
+    log.warn(`  [embed] input of ${clean.length} chars truncated to ${max} (EMBED_MAX_INPUT_CHARS). Expected for a query carrying a large attachment — a shorter query embeds to a sharper vector. If it fires for stored chunks, raise it.`)
   }
   // Truncation is itself a cut at a code-unit index, so it can orphan a surrogate of its own.
   return stripLoneSurrogates(clean.slice(0, max))

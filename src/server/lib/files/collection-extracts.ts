@@ -5,6 +5,7 @@ import { languageModel, outputCap, type ModelTarget } from '../llm.ts'
 import { LANGUAGE_RULE } from './transforms.ts'
 import { digestOf, mapInputChars, modelKey, withoutThinking } from './collection-digests.ts'
 import type { CollectionDoc } from './collection-coverage.ts'
+import { log } from '../log.ts'
 
 /** Task-aware extracts: each document read for the task at hand — the user's message, and the card of
  *  a draft they attached — rather than summarised the same way for every question. The answer is then
@@ -56,7 +57,7 @@ export async function extractOf(doc: CollectionDoc, others: string[], task: stri
     return joinParts(outs)
   } catch (e) {
     if (abortSignal?.aborted) throw e
-    console.error(`  [coverage] extract of ${doc.filename} failed, using its digest:`, e)
+    log.error(`  [coverage] extract of ${doc.filename} failed, using its digest:`, e)
     return { text: await digestOf(doc, model, abortSignal), relevant: true }
   }
 }
@@ -119,12 +120,13 @@ export async function draftCard(draft: string, model: ModelTarget, abortSignal?:
       abortSignal,
     })
     const card = withoutThinking(text).slice(0, DRAFT_CARD_MAX_CHARS * 2)
-    if (draftCards.size >= DRAFT_CARDS_KEPT) draftCards.delete(draftCards.keys().next().value!)
+    const oldest = draftCards.keys().next()
+    if (draftCards.size >= DRAFT_CARDS_KEPT && !oldest.done) draftCards.delete(oldest.value)
     draftCards.set(key, card)
     return card
   } catch (e) {
     if (abortSignal?.aborted) throw e
-    console.error('  [coverage] draft card failed, reading for the task alone:', e)
+    log.error('  [coverage] draft card failed, reading for the task alone:', e)
     return ''
   }
 }

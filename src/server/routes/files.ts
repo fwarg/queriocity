@@ -30,6 +30,8 @@ import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
 import { fetchUrl, urlLabel } from '../lib/fetch-url.ts'
 import { rateLimitByUser, ingestLimiter } from '../lib/rate-limit.ts'
 import { deleteFileChunks } from '../lib/vector-cleanup.ts'
+import { log } from '../lib/log.ts'
+import { epochSeconds } from '../lib/epoch.ts'
 
 export const filesRouter = new Hono<AppEnv>()
 
@@ -71,14 +73,14 @@ filesRouter.post('/upload', ...uploadGuard('upload'), async (c) => {
   if (file instanceof Response) return file
 
   const buffer = await file.arrayBuffer()
-  console.log(`\n━━━ [upload] "${file.name}"  type=${file.type}  size=${(file.size / 1024).toFixed(0)}KB`)
+  log.info(`\n━━━ [upload] "${file.name}"  type=${file.type}  size=${(file.size / 1024).toFixed(0)}KB`)
   try {
     const fileId = await ingestFile(buffer, file.name, file.type, userId)
-    console.log(`  [upload] done → fileId=${fileId}`)
+    log.info(`  [upload] done → fileId=${fileId}`)
     return c.json({ fileId, filename: file.name })
   } catch (e) {
     const msg = e instanceof Error ? e.message : 'Upload failed'
-    console.error(`  [upload] failed: ${msg}`)
+    log.error(`  [upload] failed: ${msg}`)
     return c.json({ error: msg }, 400)
   }
 })
@@ -89,7 +91,7 @@ filesRouter.post('/ingest-url', rateLimitByUser(ingestLimiter, 'ingest-url'), as
   const url = body.url?.trim()
   if (!url) return c.json({ error: 'No URL provided' }, 400)
   try { new URL(url) } catch { return c.json({ error: 'Invalid URL' }, 400) }
-  console.log(`\n━━━ [ingest-url] ${url}`)
+  log.info(`\n━━━ [ingest-url] ${url}`)
 
   const fetched = await fetchUrl(url)
   if (!fetched.ok) return c.json({ error: `Could not fetch URL: ${fetched.error}` }, 400)
@@ -101,7 +103,7 @@ filesRouter.post('/ingest-url', rateLimitByUser(ingestLimiter, 'ingest-url'), as
     // The address itself, not the label derived from it: urlLabel() drops the scheme and
     // truncates, so it cannot be turned back into something fetchable.
     const fileId = await ingestFile(buffer, filename, 'text/plain', userId, url)
-    console.log(`  [ingest-url] done → fileId=${fileId}`)
+    log.info(`  [ingest-url] done → fileId=${fileId}`)
     return c.json({ fileId, filename }, 201)
   } catch (e) {
     const msg = e instanceof Error ? e.message : 'Ingest failed'
@@ -115,12 +117,12 @@ filesRouter.post('/extract', ...uploadGuard('extract'), async (c) => {
   if (file instanceof Response) return file
   const maxChars = await getNumberSetting('attachment_chars', 20000)
   const buffer = await file.arrayBuffer()
-  console.log(`\n━━━ [extract] "${file.name}"  type=${file.type}  size=${(file.size / 1024).toFixed(0)}KB`)
+  log.info(`\n━━━ [extract] "${file.name}"  type=${file.type}  size=${(file.size / 1024).toFixed(0)}KB`)
   const text = await extractFileText(buffer, file.type)
   if (!isUsableText(text)) {
     return c.json({ error: 'Could not extract readable text from this file. It may be corrupted or in an unsupported encoding.' }, 400)
   }
-  console.log(`  [extract] done → ${text.length} chars`)
+  log.info(`  [extract] done → ${text.length} chars`)
   // Says when the text was cut, so the client can offer the library instead of a silent loss.
   return c.json({ filename: file.name, content: text.slice(0, maxChars), truncated: text.length > maxChars, totalChars: text.length })
 })
@@ -184,7 +186,6 @@ filesRouter.get('/', async (c) => {
 /** Drizzle hands back a `Date` for a timestamp column, and `c.json` renders that as an ISO string —
  *  which the client multiplies by 1000 and gets `Invalid Date`. Every other route converts here
  *  rather than in the client, so this one does too. */
-const epochSeconds = (d: Date | null) => d ? Math.floor(d.getTime() / 1000) : null
 
 /** Topics are stored as a JSON array. A hand-edited or half-written value must not break the list,
  *  which is the one screen a user would go to in order to delete the offending resource. */
@@ -325,7 +326,7 @@ filesRouter.post('/tags/tidy', async (c) => {
   try {
     return c.json({ changes: await proposeTagTidy(c.get('userId')) })
   } catch (e) {
-    console.warn(`  [tags] tidy failed: ${e instanceof Error ? e.message : e}`)
+    log.warn(`  [tags] tidy failed: ${e instanceof Error ? e.message : e}`)
     return c.json({ error: 'Could not propose tag changes' }, 502)
   }
 })
@@ -475,7 +476,7 @@ filesRouter.patch('/:id/confidential', zValidator('json', z.object({ confidentia
   if (!resource) return c.json({ error: 'Not found' }, 404)
   const { confidential } = c.req.valid('json')
   await db.update(uploadedFiles).set({ confidential }).where(eq(uploadedFiles.id, resource.id))
-  console.log(`  [confidential] resource ${resource.id} ${confidential ? 'marked' : 'unmarked'}`)
+  log.info(`  [confidential] resource ${resource.id} ${confidential ? 'marked' : 'unmarked'}`)
   return c.json({ ok: true })
 })
 
@@ -596,7 +597,7 @@ filesRouter.post('/:id/transform', zValidator('json', z.object({
     return c.json({ error: 'Pick an operation or a template' }, 400)
   }
 
-  console.log(`\n━━━ [transform] file=${resource.id}  ${operation ?? `template:${templateId}`}  ${chunkCount} chunks  ${context.length} chars`)
+  log.info(`\n━━━ [transform] file=${resource.id}  ${operation ?? `template:${templateId}`}  ${chunkCount} chunks  ${context.length} chars`)
   const { text } = await generateText({
     model: getChatModel(),
     prompt,

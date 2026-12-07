@@ -11,6 +11,8 @@ import { canUnlock, describeContents, monitorsInSpace, sessionIdsInSpace } from 
 import { deleteSessionImages } from '../lib/image-store.ts'
 import { deindexSession } from '../lib/chat-indexer.ts'
 import { deleteMemoryEmbeddings } from '../lib/memory/index.ts'
+import { log } from '../lib/log.ts'
+import { epochSeconds } from '../lib/epoch.ts'
 
 export const spacesRouter = new Hono<AppEnv>()
 
@@ -55,7 +57,7 @@ spacesRouter.get('/', async (c) => {
     .where(eq(spaces.userId, userId))
     .orderBy(spaces.createdAt)
 
-  return c.json(rows.map(r => ({ ...r, createdAt: r.createdAt instanceof Date ? Math.floor(r.createdAt.getTime() / 1000) : r.createdAt })))
+  return c.json(rows.map(r => ({ ...r, createdAt: r.createdAt instanceof Date ? epochSeconds(r.createdAt) : r.createdAt })))
 })
 
 spacesRouter.post('/', zValidator('json', z.object({
@@ -73,7 +75,7 @@ spacesRouter.post('/', zValidator('json', z.object({
   return c.json({
     id, name, kind, offline,
     chatCount: 0, memoryCount: 0, resourceCount: 0,
-    createdAt: Math.floor(now.getTime() / 1000),
+    createdAt: epochSeconds(now),
   }, 201)
 })
 
@@ -133,9 +135,9 @@ spacesRouter.patch('/:id', zValidator('json', z.object({
   if (kind !== undefined) update.kind = kind
   await db.update(spaces).set(update).where(eq(spaces.id, id))
   if (offline !== undefined && offline !== space.offline) {
-    console.log(`  [space] ${id} ${offline ? 'locked (offline)' : 'unlocked'}`)
+    log.info(`  [space] ${id} ${offline ? 'locked (offline)' : 'unlocked'}`)
   }
-  if (kind !== undefined && kind !== space.kind) console.log(`  [space] ${id} promoted to a space`)
+  if (kind !== undefined && kind !== space.kind) log.info(`  [space] ${id} promoted to a space`)
   return c.json({ ok: true })
 })
 
@@ -168,7 +170,7 @@ spacesRouter.delete('/:id', async (c) => {
       await db.delete(chatSessions).where(eq(chatSessions.id, sessionId))
     }
     deletedChats = sessionIds.length
-    if (deletedChats) console.log(`  [space] deleted ${deletedChats} chat(s) with locked space ${id}`)
+    if (deletedChats) log.info(`  [space] deleted ${deletedChats} chat(s) with locked space ${id}`)
   }
 
   // space_memories cascades from spaces, but memory_embeddings is vec0 and cannot, so collect the

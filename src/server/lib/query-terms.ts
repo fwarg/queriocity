@@ -1,11 +1,12 @@
 /** Shared query-comparison helpers, used to suppress redundant searches (researcher.ts) and to
  *  judge whether a reformulated query still resembles what the user asked (reformulate.ts). */
+import { config } from './config.ts'
 
 // Jaccard overlap above which two queries are treated as the same search. Balanced gets only two
 // tool rounds, so a query that merely rephrases one already run costs a quarter of the mode's
 // entire search budget. Tuned high deliberately: suppressing a genuine refinement is worse than
 // allowing a near-duplicate, so this only catches queries that are substantively the same.
-export const QUERY_DUPLICATE_THRESHOLD = parseFloat(process.env.QUERY_DUPLICATE_THRESHOLD ?? '0.8')
+export const QUERY_DUPLICATE_THRESHOLD = config.queryDuplicateThreshold
 
 // Ignored when comparing queries: they carry no topical signal, so two queries differing only in
 // stopwords are the same search. Kept deliberately short — a long list starts eating real terms.

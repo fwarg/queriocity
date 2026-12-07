@@ -7,6 +7,7 @@ import { trimMessages, CONTEXT_RESERVE_FRACTION } from '../trim-messages.ts'
 import { collectionRagBudget } from './prepare.ts'
 import { AnswerStream } from './stream-answer.ts'
 import { userQueryOf, withInstructions, type TurnContext, type TurnResult, type TurnSink } from './context.ts'
+import { log } from '../log.ts'
 
 /** Flash mode: one model call, no search, answering from memory and picked documents only. */
 export async function runFlashTurn(ctx: TurnContext, sink: TurnSink): Promise<TurnResult> {
@@ -33,7 +34,7 @@ export async function runFlashTurn(ctx: TurnContext, sink: TurnSink): Promise<Tu
   // same reasoning-capable model whose <think> output the other modes strip. Flash has no
   // thinking channel, so the extracted thinking is discarded rather than shown.
   const content = await new AnswerStream(sink, { citations: false }).consume(result.stream)
-  console.log(`  [flash] done in ${Date.now() - t0}ms, ${content.length} chars`)
+  log.info(`  [flash] done in ${Date.now() - t0}ms, ${content.length} chars`)
   return { content, sources: [], fileSources, cacheable: true }
 }
 

@@ -1,5 +1,6 @@
 import { generateText } from 'ai'
 import { getChatModel } from '../llm.ts'
+import { log } from '../log.ts'
 
 /** Sent with the image as the user message. Output: the image's text and a description, as plain text. */
 const VISION_PROMPT ='Extract all text and describe the content of this image in detail. Focus on any text, data, or key visual elements.'
@@ -9,7 +10,7 @@ export async function extractImageText(buffer: ArrayBuffer, mimeType: string): P
   try {
     return await visionLLM(buffer, mimeType)
   } catch (err) {
-    console.warn('[image] vision LLM failed, falling back to Tesseract:', err)
+    log.warn('[image] vision LLM failed, falling back to Tesseract:', err)
     return tesseractFallback(buffer)
   }
 }

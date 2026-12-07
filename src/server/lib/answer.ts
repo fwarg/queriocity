@@ -1,6 +1,7 @@
 import { streamText } from 'ai'
 import { languageModel, outputCap, researchMaxTokens, type ModelTarget } from './llm.ts'
 import type { SearchResult } from './search/index.ts'
+import { config } from './config.ts'
 
 /** Pieces shared by every path that produces an answer — the interactive chat route and the
  *  non-interactive monitor/RSS executor. They ran private copies of all of this, and the copies
@@ -24,7 +25,7 @@ Search results are authoritative ground truth — if they describe a product or 
 // including the reasoning tokens a thinking-capable flash model spends before it writes.
 // Lives beside FLASH_SYSTEM because it is part of the same contract: the monitor executor kept a
 // separate literal 200 and truncated digests the interactive path had already stopped truncating.
-export const FLASH_MAX_TOKENS = parseInt(process.env.FLASH_MAX_TOKENS ?? '400')
+export const FLASH_MAX_TOKENS = config.flashMaxTokens
 
 /** Cap on researcher notes handed to the writer — beyond this they crowd out the sources. */
 export const RESEARCHER_NOTES_CAP = 12000

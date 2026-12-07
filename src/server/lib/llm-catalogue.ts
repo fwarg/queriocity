@@ -3,6 +3,7 @@ import { getAppSetting, setAppSetting } from './db.ts'
 import type { ModelTarget } from './llm.ts'
 import { isLocalEndpoint } from './space-lock.ts'
 import { CATALOGUE_ID_RE, EMPTY_CATALOGUE, type CloudModel, type CloudProvider, type ExtraBody, type JsonValue, type LlmCatalogue } from '../../shared/llm-catalogue.ts'
+import { log } from './log.ts'
 
 export const CATALOGUE_SETTING = 'llm_catalogue'
 
@@ -91,7 +92,7 @@ export async function loadCatalogue(): Promise<LlmCatalogue> {
   try { json = JSON.parse(raw) } catch { json = null }
   const parsed = catalogueSchema.safeParse(json)
   if (parsed.success) return parsed.data
-  console.error(`  [llm-catalogue] stored catalogue is invalid, ignoring it: ${parsed.error.issues.map(i => i.message).join('; ')}`)
+  log.error(`  [llm-catalogue] stored catalogue is invalid, ignoring it: ${parsed.error.issues.map(i => i.message).join('; ')}`)
   return EMPTY_CATALOGUE
 }
 

@@ -11,6 +11,7 @@ import { plainCitations } from '../../../shared/note-citations.ts'
 import { HUMAN_AUTHOR, UNKNOWN_MODEL, type NoteStatus } from '../../../shared/note-trust.ts'
 import { modelTarget } from '../llm.ts'
 import { recordRevision } from './note-revisions.ts'
+import { log } from '../log.ts'
 
 /** Notes: the one resource the user writes rather than uploads.
  *
@@ -194,10 +195,10 @@ export async function simplifyNoteCitations(): Promise<number> {
       await saveNote(note.userId, { id: note.id, title: note.title, body }, { describe: false })
       changed++
     } catch (e) {
-      console.warn(`  [notes] could not simplify citations in ${note.id}: ${e instanceof Error ? e.message : e}`)
+      log.warn(`  [notes] could not simplify citations in ${note.id}: ${e instanceof Error ? e.message : e}`)
     }
   }
-  if (changed) console.log(`  [notes] simplified citation links in ${changed} note(s)`)
+  if (changed) log.info(`  [notes] simplified citation links in ${changed} note(s)`)
   return changed
 }
 
@@ -215,17 +216,17 @@ export async function reindexNotes(): Promise<number> {
       eq(uploadedFiles.kind, 'note'),
       sql`${uploadedFiles.id} NOT IN (SELECT file_id FROM file_chunk_meta)`,
     ))
-  const pending = orphaned.filter(n => n.body?.trim())
+  const pending = orphaned.flatMap(n => n.body?.trim() ? [{ id: n.id, body: n.body }] : [])
   if (!pending.length) return 0
 
-  console.log(`  [notes] re-embedding ${pending.length} note(s) with no chunks`)
+  log.info(`  [notes] re-embedding ${pending.length} note(s) with no chunks`)
   let done = 0
   for (const note of pending) {
     try {
-      await indexResourceText(note.id, note.body!, NOTE_MIME_TYPE, 0)
+      await indexResourceText(note.id, note.body, NOTE_MIME_TYPE, 0)
       done++
     } catch (e) {
-      console.warn(`  [notes] could not re-embed ${note.id}: ${e instanceof Error ? e.message : e}`)
+      log.warn(`  [notes] could not re-embed ${note.id}: ${e instanceof Error ? e.message : e}`)
     }
   }
   return done

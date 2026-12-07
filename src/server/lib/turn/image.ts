@@ -8,7 +8,10 @@ import { findLeakedToolCall, stripLeakedToolCall, coerceNumericArgs, findLeakedI
 import { trimMessages, CONTEXT_RESERVE_FRACTION } from '../trim-messages.ts'
 import { IMAGE_API, imageFilePath, randomSeed, resolveSteps, saveGeneratedImage } from '../image-store.ts'
 import { imageBackend, compensateSteps, DEFAULT_EDIT_STRENGTH } from '../image-api.ts'
+import { EGRESS_REFUSED_MSG, applyEgressMode, createEgressContext, inspectQuery, noteSeenUrl, noteTaint, noteUserText } from '../egress-guard.ts'
 import { withKeepalive, type TurnContext, type TurnResult, type TurnSink } from './context.ts'
+import { log } from '../log.ts'
+import { envString } from '../config.ts'
 
 /** Render settings used for each generated image, so an edit inherits them from its source.
  *
@@ -95,6 +98,8 @@ class ImageJob {
   readonly pendingSources: SearchResult[] = []
   readonly engineErrors = new Map<string, EngineError>()
   readonly emitted: Array<{ url: string; alt: string }> = []
+  /** What this turn has seen, so the egress guard can tell a query carrying it from a plain one. */
+  private readonly egress = createEgressContext()
   sawImageTool = false
 
   constructor(
@@ -105,6 +110,7 @@ class ImageJob {
   ) {
     for (const m of ctx.msgs) {
       for (const [, url] of m.content.matchAll(IMAGE_MD_RE)) this.lastGeneratedImageUrl = url
+      if (m.role === 'user') noteUserText(this.egress, m.content)
     }
   }
 
@@ -112,13 +118,13 @@ class ImageJob {
     const usedSeed = seed ?? randomSeed()
     const usedSteps = resolveSteps(quality, steps)
     const origin = quality ?? (steps ? 'explicit' : 'default')
-    console.log(`  [image] → ${this.baseUrl} (${IMAGE_API})  prompt="${clip(prompt)}"  negative="${clip(negative_prompt ?? '')}"  size=${size ?? 'default'}  steps=${usedSteps} (${origin})  seed=${usedSeed}${seed === undefined ? ' (random)' : ''}`)
+    log.info(`  [image] → ${this.baseUrl} (${IMAGE_API})  prompt="${clip(prompt)}"  negative="${clip(negative_prompt ?? '')}"  size=${size ?? 'default'}  steps=${usedSteps} (${origin})  seed=${usedSeed}${seed === undefined ? ' (random)' : ''}`)
     try {
       const bytes = await imageBackend(this.baseUrl).generate({ prompt, size, negativePrompt: negative_prompt, steps: usedSteps, seed: usedSeed })
       await this.saved(bytes, { negativePrompt: negative_prompt, steps: usedSteps, seed: usedSeed })
       return { success: true, prompt, seed: usedSeed }
     } catch (e) {
-      console.error(`  [image] error:`, e)
+      log.error(`  [image] error:`, e)
       return { success: false, error: e instanceof Error ? e.message : String(e), prompt }
     }
   }
@@ -142,14 +148,14 @@ class ImageJob {
     // Steps are scaled by 1/strength inside the backend, so report what is actually sent —
     // the tier alone reads like the compensation never happened.
     const sentSteps = IMAGE_API === 'sdapi' ? compensateSteps(usedSteps, strength ?? DEFAULT_EDIT_STRENGTH) : usedSteps
-    console.log(`  [image] edit → ${this.baseUrl} (${IMAGE_API})  prompt="${clip(prompt)}"  negative="${clip(usedNegative ?? '')}"${negative_prompt === undefined && usedNegative ? ' (carried)' : ''}  strength=${strength ?? DEFAULT_EDIT_STRENGTH}${strength === undefined ? ' (default)' : ''}  steps=${usedSteps} (${stepOrigin}) → ${sentSteps} sent  seed=${usedSeed}${seedOrigin}`)
+    log.info(`  [image] edit → ${this.baseUrl} (${IMAGE_API})  prompt="${clip(prompt)}"  negative="${clip(usedNegative ?? '')}"${negative_prompt === undefined && usedNegative ? ' (carried)' : ''}  strength=${strength ?? DEFAULT_EDIT_STRENGTH}${strength === undefined ? ' (default)' : ''}  steps=${usedSteps} (${stepOrigin}) → ${sentSteps} sent  seed=${usedSeed}${seedOrigin}`)
     try {
       const image = await readFile(imagePath)
       const bytes = await imageBackend(this.baseUrl).edit({ image, prompt, strength, size, negativePrompt: usedNegative, steps: usedSteps, seed: usedSeed })
       await this.saved(bytes, { negativePrompt: usedNegative, steps: usedSteps, seed: usedSeed })
       return { success: true, prompt, seed: usedSeed }
     } catch (e) {
-      console.error(`  [image] edit error:`, e)
+      log.error(`  [image] edit error:`, e)
       return { success: false, error: e instanceof Error ? e.message : String(e), prompt }
     }
   }
@@ -160,12 +166,24 @@ class ImageJob {
     rememberRender(this.pendingImageUrl, settings)
   }
 
+  /** The same check as research mode's searches: asks the user when unsure; no one to ask means no.
+   *  The diffusion prompt itself is not checked — the image server is normally local. */
+  private async permitted(query: string): Promise<boolean> {
+    const v = applyEgressMode(inspectQuery(query, this.egress), 'search', query)
+    if (v.action === 'allow') return true
+    if (v.action === 'block' || !this.sink.requestApproval) return false
+    return this.sink.requestApproval({ kind: 'search', target: query, reasons: v.reasons })
+  }
+
   async search(query: string) {
-    console.log(`  [image] web_search "${query}"`)
+    log.info(`  [image] web_search "${clip(query)}"`)
     if (this.searchBudget.queriesRemaining <= 0) return 'The search limit for this request is reached — continue with what you already know.'
+    if (!await this.permitted(query)) return EGRESS_REFUSED_MSG.error
     const results = await webSearch(query, 10, undefined, errors => errors.forEach(e => this.engineErrors.set(e.engine, e)), this.searchBudget)
     const seen = new Set(this.sources.map(s => s.url))
     for (const r of results) {
+      noteSeenUrl(this.egress, r.url)
+      noteTaint(this.egress, r.content)
       if (seen.has(r.url)) continue
       seen.add(r.url)
       this.sources.push(r)
@@ -226,7 +244,7 @@ class ImageJob {
 
 /** Image mode: the chat model drives generate/edit/search tools, and the rendered images become the answer. */
 export async function runImageTurn(ctx: TurnContext, sink: TurnSink): Promise<TurnResult> {
-  const baseUrl = process.env.IMAGE_BASE_URL?.trim() || undefined
+  const baseUrl = envString('IMAGE_BASE_URL')
   if (!baseUrl) {
     const notConfigured = 'Image generation is not configured. Set the IMAGE_BASE_URL environment variable to enable it.'
     await sink.emit({ type: 'text', delta: notConfigured })
@@ -254,7 +272,7 @@ export async function runImageTurn(ctx: TurnContext, sink: TurnSink): Promise<Tu
     for (const img of job.emitted) full += `${full ? '\n\n' : ''}![${img.alt}](${img.url})`
     return full
   })
-  console.log(`  [image] done in ${Date.now() - t0}ms, ${content.length} chars`)
+  log.info(`  [image] done in ${Date.now() - t0}ms, ${content.length} chars`)
   return { content, sources: job.sources, fileSources: [], cacheable: false }
 }
 
@@ -317,14 +335,14 @@ async function recoverLeakedCall(sink: TurnSink, job: ImageJob, rawText: string)
   const isEdit = leak.action === 'edit_image'
   const parsed = isEdit ? editImageSchema.safeParse(args) : generateImageSchema.safeParse(args)
   if (!parsed.success) {
-    console.warn(`  [image] recovered ${leak.action} args rejected: ${parsed.error.issues.map(i => i.path.join('.')).join(', ')}`)
+    log.warn(`  [image] recovered ${leak.action} args rejected: ${parsed.error.issues.map(i => i.path.join('.')).join(', ')}`)
     return leak
   }
   await sink.step(isEdit ? { kind: 'image', detail: 'Editing image…', detailKey: 'log.imageEdit' } : { kind: 'image' })
   const r = isEdit
     ? await job.edit(parsed.data as z.infer<typeof editImageSchema>)
     : await job.generate(parsed.data as z.infer<typeof generateImageSchema>)
-  if (!await job.emitRendered(r)) console.warn(`  [image] recovered ${leak.action} call failed: ${r.error ?? 'no image'}`)
+  if (!await job.emitRendered(r)) log.warn(`  [image] recovered ${leak.action} call failed: ${r.error ?? 'no image'}`)
   return leak
 }
 
@@ -335,10 +353,10 @@ async function recoverLeakedCall(sink: TurnSink, job: ImageJob, rawText: string)
 async function recoverExternalImage(sink: TurnSink, job: ImageJob, rawText: string) {
   const [leakedImg] = findLeakedImageMarkdown(rawText, isLocalImage)
   if (!leakedImg?.prompt || job.producedImage) return
-  console.warn(`  [image] recovered a prompt from a model-written external image URL: ${leakedImg.url.slice(0, 120)}`)
+  log.warn(`  [image] recovered a prompt from a model-written external image URL: ${leakedImg.url.slice(0, 120)}`)
   const parsed = generateImageSchema.safeParse({ prompt: leakedImg.prompt })
   if (!parsed.success) return
   await sink.step({ kind: 'image' })
   const r = await job.generate(parsed.data)
-  if (!await job.emitRendered(r)) console.warn(`  [image] recovered external-URL call failed: ${r.error ?? 'no image'}`)
+  if (!await job.emitRendered(r)) log.warn(`  [image] recovered external-URL call failed: ${r.error ?? 'no image'}`)
 }

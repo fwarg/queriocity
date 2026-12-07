@@ -2,6 +2,8 @@
 
 import { rerank, rerankEnabled } from '../reranker.ts'
 import { splitGroupedCitations } from '../../../shared/citations.ts'
+import { log } from '../log.ts'
+import { config } from '../config.ts'
 
 export interface MemorySource { url: string; title: string }
 
@@ -15,7 +17,7 @@ export interface MemoryFact { text: string; sources?: MemorySource[] }
 /** Most web sources to keep on one memory. A note backed by more than a handful of pages is worse
  *  than one backed by none — the list stops being a pointer and becomes noise. Env-overridable
  *  like the other memory tuning constants. */
-export const MEMORY_MAX_SOURCES = parseInt(process.env.MEMORY_MAX_SOURCES ?? '', 10) || 5
+export const MEMORY_MAX_SOURCES = config.memoryMaxSources
 
 export const slimSource = (s: MemorySource): MemorySource => ({ url: s.url, title: s.title || s.url })
 
@@ -74,7 +76,7 @@ export async function pickFallbackSources(
         .map(i => pool[i]).filter((s): s is RankableSource => s != null)
       if (ranked.length) return ranked.slice(0, MEMORY_MAX_SOURCES).map(slimSource)
     } catch (e) {
-      console.error('  [memory] source rerank failed, falling back to citation order:', e)
+      log.error('  [memory] source rerank failed, falling back to citation order:', e)
     }
   }
   return [...pool]

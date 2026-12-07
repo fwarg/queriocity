@@ -11,6 +11,7 @@
  *  Takes the connection as a parameter rather than importing db.ts, which runs `migrate` at load. */
 
 import type { Database } from 'bun:sqlite'
+import { log } from './log.ts'
 
 /** The version a new database starts at, and the one scripts/migrate-legacy-db.ts converts to.
  *  0 was the unversioned era, whose databases drifted with the code that created them (missing
@@ -388,7 +389,7 @@ export function migrate(sqlite: Database): void {
       sqlite.run(SCHEMA)
       sqlite.run(`PRAGMA user_version = ${BASELINE_VERSION}`)
     })()
-    console.log(`[db] created schema at version ${BASELINE_VERSION}`)
+    log.info(`[db] created schema at version ${BASELINE_VERSION}`)
   }
   const current = versionOf(sqlite)
   if (current < BASELINE_VERSION) {
@@ -403,6 +404,6 @@ export function migrate(sqlite: Database): void {
       MIGRATIONS[version - BASELINE_VERSION](sqlite)
       sqlite.run(`PRAGMA user_version = ${version + 1}`)
     })()
-    console.log(`[db] schema migrated to version ${version + 1}`)
+    log.info(`[db] schema migrated to version ${version + 1}`)
   }
 }

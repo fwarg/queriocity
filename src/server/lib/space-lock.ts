@@ -3,6 +3,7 @@ import { count, eq } from 'drizzle-orm'
 import { db, spaces, chatSessions, spaceMemories, spaceFiles, monitors } from './db.ts'
 import { isBlockedAddress } from './url-guard.ts'
 import { describeModels } from './llm.ts'
+import { rerankBaseUrl } from './reranker.ts'
 
 /** Locked ("offline") spaces: no web search, no URL fetching, no image generation.
  *
@@ -106,7 +107,7 @@ export async function sessionIdsInSpace(spaceId: string): Promise<string[]> {
  *  Every model role is checked: the small and thinking models are sent the document too. */
 export function remoteModelEndpoints(): string[] {
   const remote: string[] = []
-  const rerankURL = process.env.RERANK_BASE_URL ?? process.env.BASE_URL
+  const rerankURL = rerankBaseUrl()
   const endpoints: Array<[string, string | undefined]> = [
     ...describeModels().map(t => [t.role, t.baseURL] as [string, string]),
     ['rerank', rerankURL],

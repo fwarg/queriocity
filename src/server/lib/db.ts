@@ -5,8 +5,10 @@ import { eq, sql } from 'drizzle-orm'
 import { sqliteTable, text, integer, primaryKey, type AnySQLiteColumn } from 'drizzle-orm/sqlite-core'
 import { migrate } from './migrations.ts'
 import { parseUserSettings, type UserSettings } from '../../shared/user-settings.ts'
+import { log } from './log.ts'
+import { config } from './config.ts'
 
-const DB_PATH = process.env.DB_PATH ?? 'queriocity.db'
+const DB_PATH = config.dbPath
 
 const sqlite = new Database(DB_PATH)
 sqlite.loadExtension(sqliteVec.getLoadablePath())
@@ -216,18 +218,9 @@ export const tags = sqliteTable('tags', {
   path: text('path').notNull(),
 })
 
-export const resourceTags = sqliteTable('resource_tags', {
-  resourceId: text('resource_id').notNull().references(() => uploadedFiles.id, { onDelete: 'cascade' }),
-  tagId: text('tag_id').notNull().references(() => tags.id, { onDelete: 'cascade' }),
-}, (t) => ({ pk: primaryKey({ columns: [t.resourceId, t.tagId] }) }))
-
-/** `[[wikilinks]]` from a note, rebuilt from its body on every save. `dstId` is null while the link
- *  names a title no resource has yet; creating or renaming one to that title resolves it. */
-export const resourceLinks = sqliteTable('resource_links', {
-  srcId: text('src_id').notNull().references(() => uploadedFiles.id, { onDelete: 'cascade' }),
-  dstId: text('dst_id').references(() => uploadedFiles.id, { onDelete: 'set null' }),
-  dstTitle: text('dst_title').notNull(),
-})
+// `resource_tags` (resource ↔ tag) and `resource_links` (a note's `[[wikilinks]]`, rebuilt on every
+// save; `dst_id` null until a resource has the linked title) are created in migrations.ts and only
+// read and written with raw SQL, so they have no Drizzle definition.
 
 export const spaceFiles = sqliteTable('space_files', {
   spaceId: text('space_id').notNull().references(() => spaces.id, { onDelete: 'cascade' }),
@@ -285,7 +278,7 @@ export const monitorRuns = sqliteTable('monitor_runs', {
 
 // --- Init ---
 
-export const EMBED_DIMS = parseInt(process.env.EMBED_DIMENSIONS ?? '1536')
+export const EMBED_DIMS = config.embedDimensions
 
 /** True when a vec0 table exists at a dimension other than the one now configured. */
 function dimensionChanged(table: string): boolean {
@@ -329,15 +322,15 @@ export function ensureVectorTables(): void {
   // `*_chunk_meta` rows, so reembedMissingVectors() at startup restores them from text already on
   // disk — which is why neither is gated behind ALLOW_EMBED_RESET any more: there is nothing left to destroy.
   const stale = fingerprintChanged()
-  if (stale) console.log('[db] Embedding model or EMBED_DOCUMENT_PREFIX changed → recreating vector tables, text kept for re-embedding')
+  if (stale) log.info('[db] Embedding model or EMBED_DOCUMENT_PREFIX changed → recreating vector tables, text kept for re-embedding')
 
   if (stale || dimensionChanged('file_chunks')) {
-    console.log(`[db] Recreating file_chunks (${EMBED_DIMS} dims), resources kept for re-embedding`)
+    log.info(`[db] Recreating file_chunks (${EMBED_DIMS} dims), resources kept for re-embedding`)
     resetFileEmbeddings()
   }
 
   if (stale || dimensionChanged('chat_chunks')) {
-    console.log(`[db] Recreating chat_chunks (${EMBED_DIMS} dims), history kept for re-embedding`)
+    log.info(`[db] Recreating chat_chunks (${EMBED_DIMS} dims), history kept for re-embedding`)
     sqlite.run('DROP TABLE IF EXISTS chat_chunks')
   }
 
@@ -358,7 +351,7 @@ export function ensureVectorTables(): void {
     "SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_embeddings'"
   ).get() as { sql: string } | null
   if (existingMemVec && (stale || !existingMemVec.sql.includes(`FLOAT[${EMBED_DIMS}]`))) {
-    console.log(`[db] Recreating memory_embeddings (${EMBED_DIMS} dims)`)
+    log.info(`[db] Recreating memory_embeddings (${EMBED_DIMS} dims)`)
     sqlite.run('DROP TABLE IF EXISTS memory_embeddings')
   }
   sqlite.run(`CREATE VIRTUAL TABLE IF NOT EXISTS memory_embeddings USING vec0(

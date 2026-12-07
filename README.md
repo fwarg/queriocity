@@ -1492,7 +1492,7 @@ In **Admin → Users**, each user's **Models ▾** fold-out switches model picki
 
 ## Environment variables
 
-Create a `.env` file (or set variables in your shell):
+Create a `.env` file (or set variables in your shell): An empty value (`NAME=`) counts as unset and gets the default; a number that does not parse also gets the default. Except where noted, a change takes effect on restart.
 
 ```dotenv
 # ── Unified base URL (optional shorthand) ────────────────────────────────────
@@ -1682,6 +1682,11 @@ JWT_SECRET=change-me-in-production-32chars!!
 # RATE_LIMIT_CHAT_PER_MIN=30
 # RATE_LIMIT_SUGGEST_PER_MIN=60
 # RATE_LIMIT_INGEST_PER_MIN=10
+
+# ── Logging ──────────────────────────────────────────────────────────────────
+# LOG_LEVEL=info                             # debug | info | warn | error. info: requests, each
+#                                            # turn's summary, jobs, admin actions; debug adds the
+#                                            # per-step trace (searches, fetches, rewrites)
 
 # ── Embedding reset ──────────────────────────────────────────────────────────
 # ALLOW_EMBED_RESET is obsolete and no longer read. Changing EMBED_DIMENSIONS

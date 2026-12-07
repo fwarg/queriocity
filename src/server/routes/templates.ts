@@ -8,6 +8,7 @@ import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
 import { trustByNote } from '../lib/files/note-trust.ts'
 import { COLLECTION_MODES } from '../../shared/context.ts'
 import { MAX_EXAMPLES, MAX_INSTRUCTION_NOTES, MAX_INSTRUCTION_TEXT, type RecipeSettings } from '../../shared/recipes.ts'
+import { epochSeconds } from '../lib/epoch.ts'
 
 export const templatesRouter = new Hono<AppEnv>()
 templatesRouter.use('*', authMiddleware)
@@ -37,7 +38,7 @@ function templateJson(userId: string, r: TemplateRow) {
     instructions: notes.map(n => ({ ...n, trust: trust.get(n.id)?.trust ?? 'unknown' })),
     examples: titled(userId, ids(r.exampleFileIds)),
     settings: r.settings ? JSON.parse(r.settings) as RecipeSettings : {},
-    createdAt: Math.floor((r.createdAt as Date).getTime() / 1000),
+    createdAt: epochSeconds(r.createdAt as Date),
   }
 }
 
@@ -88,7 +89,8 @@ templatesRouter.post('/', zValidator('json', templateBody), async (c) => {
     createdAt: now, updatedAt: now,
   })
   const row = await db.select().from(customTemplates).where(eq(customTemplates.id, id)).get()
-  return c.json(templateJson(userId, row!), 201)
+  if (!row) return c.json({ error: 'Not found' }, 404)
+  return c.json(templateJson(userId, row), 201)
 })
 
 templatesRouter.patch('/:id', zValidator('json', templateBody.partial()), async (c) => {
@@ -102,7 +104,8 @@ templatesRouter.patch('/:id', zValidator('json', templateBody.partial()), async 
   await db.update(customTemplates).set({ name, promptText, suggestedMode, description, ...recipeColumns(body), updatedAt: new Date() })
     .where(eq(customTemplates.id, id))
   const row = await db.select().from(customTemplates).where(eq(customTemplates.id, id)).get()
-  return c.json(templateJson(userId, row!))
+  if (!row) return c.json({ error: 'Not found' }, 404)
+  return c.json(templateJson(userId, row))
 })
 
 templatesRouter.delete('/:id', async (c) => {

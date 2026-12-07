@@ -9,6 +9,7 @@ import { embedText } from '../embeddings.ts'
 import { embedMemory, deleteMemoryEmbeddings } from './store.ts'
 import { rankMemoriesByRelevance, selectMemories } from './recall.ts'
 import type { UserSettings } from '../../../shared/user-settings.ts'
+import { log } from '../log.ts'
 
 export async function getUserMemories(userId: string) {
   return db.select().from(userMemories)
@@ -29,7 +30,7 @@ export async function saveUserMemory(
   // what the model decides to file away about them, into a profile attached to every future
   // prompt, is not — and an address or key there is a leak, not a preference.
   if (source === 'tool' && isSensitiveFact(trimmed)) {
-    console.warn(`  [memory] refused user memory containing an identifier: "${trimmed.slice(0, 40)}…"`)
+    log.warn(`  [memory] refused user memory containing an identifier: "${trimmed.slice(0, 40)}…"`)
     return ''
   }
 
@@ -48,7 +49,7 @@ export async function saveUserMemory(
   const now = new Date()
   await db.insert(userMemories).values({ id, userId, content: trimmed, source, createdAt: now, updatedAt: now })
   await embedMemory(id, trimmed)
-  console.log(`  [memory] saved user memory (${source}): "${trimmed.slice(0, 60)}"`)
+  log.info(`  [memory] saved user memory (${source}): "${trimmed.slice(0, 60)}"`)
   return id
 }
 
@@ -81,13 +82,13 @@ export async function buildUserMemoryBlock(
     try {
       ranked = (await rankMemoriesByRelevance(rest, query, await embedText(query, 'query'))) ?? rest
     } catch (e) {
-      console.error('  [memory] user memory ranking failed:', e)
+      log.error('  [memory] user memory ranking failed:', e)
     }
   }
 
   const { chosen } = selectMemories(guaranteed, ranked, tokenBudget - estimateTokens(header))
   if (!chosen.length) return ''
-  console.log(`  [memory] injecting ${chosen.length}/${all.length} user memories`)
+  log.info(`  [memory] injecting ${chosen.length}/${all.length} user memories`)
   return header + '\n' + chosen.map(m => `- ${m.content}`).join('\n')
 }
 
@@ -247,7 +248,7 @@ export async function suggestUserMemories(
       })
       if (kept.length) perSession.push(kept.slice(0, SUGGEST_PER_SESSION))
     } catch (e) {
-      console.error(`  [memory] suggestion scan failed for session ${sessions[i].id.slice(0, 8)}:`, e)
+      log.error(`  [memory] suggestion scan failed for session ${sessions[i].id.slice(0, 8)}:`, e)
     }
   }
 
@@ -283,7 +284,7 @@ export async function suggestUserMemories(
     nearDuplicate && `${nearDuplicate} near-duplicates`,
     redacted && `${redacted} identifying`,
   ].filter(Boolean).join(', ')
-  console.log(`  [memory] suggested ${suggestions.length} user memories from ${sessions.length} sessions${dropped ? ` (dropped ${dropped})` : ''}`)
+  log.info(`  [memory] suggested ${suggestions.length} user memories from ${sessions.length} sessions${dropped ? ` (dropped ${dropped})` : ''}`)
   return suggestions
 }
 

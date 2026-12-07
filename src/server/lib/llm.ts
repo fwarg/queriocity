@@ -2,6 +2,8 @@ import { createOpenAI } from '@ai-sdk/openai'
 import { wrapLanguageModel, type EmbeddingModel } from 'ai'
 import { getAppSettingSync } from './db.ts'
 import { observeResponse, modelMiddleware, type ResponseProbe, type TokenUsage } from './llm-metering.ts'
+import { log } from './log.ts'
+import { config, envString, envInt } from './config.ts'
 
 export type { TokenUsage } from './llm-metering.ts'
 
@@ -25,7 +27,7 @@ export function ollamaOpenAIBase(baseURL: string): string {
   const rewritten = trimmed.replace(/\/api$/, '') + '/v1'
   if (!warnedOllamaUrls.has(baseURL)) {
     warnedOllamaUrls.add(baseURL)
-    console.warn(`  [llm] ollama provider now uses the OpenAI-compatible endpoint — using ${rewritten} instead of ${baseURL}. Update your *_BASE_URL to end in /v1 to silence this.`)
+    log.warn(`  [llm] ollama provider now uses the OpenAI-compatible endpoint — using ${rewritten} instead of ${baseURL}. Update your *_BASE_URL to end in /v1 to silence this.`)
   }
   return rewritten
 }
@@ -61,7 +63,7 @@ function withExtraBody(init: RequestInit | undefined, extra: Record<string, unkn
 
 // Output cap for the research/writer generations. Backstop against runaway
 // (esp. thinking-model) loops; covers reasoning + answer tokens together.
-export const DEFAULT_RESEARCH_MAX_TOKENS = process.env.RESEARCH_MAX_TOKENS ?? '6000'
+export const DEFAULT_RESEARCH_MAX_TOKENS = String(config.researchMaxTokens)
 /** The cap in force: the admin's `research_max_tokens`, else the env default. */
 export const researchMaxTokens = () => Number(getAppSettingSync('research_max_tokens', DEFAULT_RESEARCH_MAX_TOKENS))
 
@@ -81,7 +83,7 @@ export const DEFAULT_MEMORY_TOKEN_BUDGET = 1500
  *  fractions below were written to sit on top of. Dense technical text, code and non-English tokenize
  *  worse (nearer 3); lower this if a server starts rejecting requests as over-context, rather than
  *  re-introducing a second ratio somewhere. */
-export const CHARS_PER_TOKEN = parseFloat(process.env.CHARS_PER_TOKEN ?? '') || 4
+export const CHARS_PER_TOKEN = config.charsPerToken
 
 /** Token count of a string, and its inverse. Rounded in the direction that costs budget, so a
  *  sequence of estimates can only over-report. */
@@ -98,7 +100,7 @@ const DEFAULT_CONTEXT_TOKENS: Record<ModelRole, number> = { chat: 8192, small: 4
 
 /** Declared context window of a role's model, in tokens. */
 const contextTokensFor = (role: ModelRole): number =>
-  parseInt(process.env[CONTEXT_ENV[role]] ?? '', 10) || DEFAULT_CONTEXT_TOKENS[role]
+  envInt(CONTEXT_ENV[role], DEFAULT_CONTEXT_TOKENS[role], 1)
 
 const SMALL_MODEL_CONTEXT_TOKENS = contextTokensFor('small')
 // Usable input budget for one small-model call, in chars: reserves 30% of its context for the
@@ -128,12 +130,7 @@ export const SMALL_MODEL_INPUT_CHARS = Math.floor(SMALL_MODEL_CONTEXT_TOKENS * 0
 const EMBED_CONTEXT_TOKENS = contextTokensFor('embed')
 export const EMBED_BATCH_CHARS = Math.floor(EMBED_CONTEXT_TOKENS * 0.9 * CHARS_PER_TOKEN)
 
-// EMBED_MAX_CHARS is the superseded name; honoured so an existing setting keeps working, and it
-// only ever governed the per-string bound in practice.
-const EMBED_QUALITY_CHARS =
-  parseInt(process.env.EMBED_MAX_INPUT_CHARS ?? process.env.EMBED_MAX_CHARS ?? '', 10) || 2500
-
-export const EMBED_MAX_INPUT_CHARS = Math.min(EMBED_QUALITY_CHARS, EMBED_BATCH_CHARS)
+export const EMBED_MAX_INPUT_CHARS = Math.min(config.embedMaxInputChars, EMBED_BATCH_CHARS)
 
 // Config is resolved per call, not at module load. A module-level const captures whatever the
 // environment held when the first importer pulled this in, which makes the value depend on
@@ -173,13 +170,13 @@ const ROLE_ENV_PREFIX: Record<Exclude<ModelRole, 'chat'>, string> = { small: 'SM
 function chatTarget(): ModelTarget {
   return {
     role: 'chat',
-    provider: process.env.CHAT_PROVIDER ?? process.env.BASE_PROVIDER ?? 'openai',
-    baseURL: process.env.CHAT_BASE_URL ?? process.env.BASE_URL ?? DEFAULT_BASE_URL,
-    apiKey: process.env.CHAT_API_KEY,
-    model: process.env.CHAT_MODEL ?? DEFAULT_CHAT_MODEL,
+    provider: envString('CHAT_PROVIDER') ?? envString('BASE_PROVIDER') ?? 'openai',
+    baseURL: envString('CHAT_BASE_URL') ?? envString('BASE_URL') ?? DEFAULT_BASE_URL,
+    apiKey: envString('CHAT_API_KEY'),
+    model: envString('CHAT_MODEL') ?? DEFAULT_CHAT_MODEL,
     contextTokens: contextTokensFor('chat'),
     configured: true,
-    label: process.env.CHAT_MODEL_LABEL?.trim() || undefined,
+    label: envString('CHAT_MODEL_LABEL'),
   }
 }
 
@@ -188,17 +185,18 @@ export function modelTarget(role: ModelRole): ModelTarget {
   const chat = chatTarget()
   if (role === 'chat') return chat
   const prefix = ROLE_ENV_PREFIX[role]
-  const model = process.env[`${prefix}_MODEL`]
+  // Empty counts as unset: env.template leaves `SMALL_MODEL=` blank to mean "use the chat model".
+  const model = envString(`${prefix}_MODEL`)
   return {
     role,
-    provider: process.env[`${prefix}_PROVIDER`] ?? chat.provider,
-    baseURL: process.env[`${prefix}_BASE_URL`] ?? chat.baseURL,
-    apiKey: process.env[`${prefix}_API_KEY`] ?? chat.apiKey,
+    provider: envString(`${prefix}_PROVIDER`) ?? chat.provider,
+    baseURL: envString(`${prefix}_BASE_URL`) ?? chat.baseURL,
+    apiKey: envString(`${prefix}_API_KEY`) ?? chat.apiKey,
     model: model ?? (role === 'embed' ? DEFAULT_EMBED_MODEL : chat.model),
     contextTokens: contextTokensFor(role),
     configured: model !== undefined,
     // A role borrowing the chat model borrows its label too.
-    label: process.env[`${prefix}_MODEL_LABEL`]?.trim() || (model === undefined && role !== 'embed' ? chat.label : undefined),
+    label: envString(`${prefix}_MODEL_LABEL`) ?? (model === undefined && role !== 'embed' ? chat.label : undefined),
   }
 }
 
@@ -213,7 +211,7 @@ export const displayName = (t: ModelTarget): string => t.label ?? t.model
 export const targetLabel = (t: ModelTarget): string => `${t.baseURL} model=${t.model}`
 
 /** The model flash mode runs on: the small model when FLASH_MODEL=small, else the chat model. */
-export const flashTarget = (): ModelTarget => modelTarget(process.env.FLASH_MODEL === 'small' ? 'small' : 'chat')
+export const flashTarget = (): ModelTarget => modelTarget(envString('FLASH_MODEL') === 'small' ? 'small' : 'chat')
 
 const providers = new Map<string, ReturnType<typeof createOpenAI>>()
 function provider(config: ProviderConfig) {

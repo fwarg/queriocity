@@ -1,10 +1,12 @@
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
+import { log } from './log.ts'
+import { config } from './config.ts'
 
 // Escape hatch for deployments that legitimately fetch internal pages (e.g. an intranet wiki).
-const ALLOW_PRIVATE = process.env.FETCH_ALLOW_PRIVATE_HOSTS === 'true'
+const ALLOW_PRIVATE = config.fetchAllowPrivateHosts
 if (ALLOW_PRIVATE) {
-  console.warn('[url-guard] FETCH_ALLOW_PRIVATE_HOSTS=true — URL fetching may reach loopback, LAN and cloud-metadata addresses. Any URL the model is told to fetch (including one planted in a web page it reads) can hit internal services.')
+  log.warn('[url-guard] FETCH_ALLOW_PRIVATE_HOSTS=true — URL fetching may reach loopback, LAN and cloud-metadata addresses. Any URL the model is told to fetch (including one planted in a web page it reads) can hit internal services.')
 }
 
 const INTERNAL_HOST_SUFFIXES = ['.localhost', '.internal', '.local']

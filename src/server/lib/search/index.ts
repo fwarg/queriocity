@@ -12,6 +12,7 @@ import { recordCall, recordKept, recordQuotaSkip } from './telemetry.ts'
 import { hasQuota, takeQuota } from './usage.ts'
 import type { EngineError, ProviderOutcome, SearchBudget, SearchProvider, SearchResult } from './types.ts'
 import { emptyOutcome } from './types.ts'
+import { log } from '../log.ts'
 
 export type { SearchResult, EngineError, SearchBudget } from './types.ts'
 export type { SearchKind } from './policy.ts'
@@ -34,7 +35,7 @@ function activeProviders(policy: SearchPolicy, role?: Role): Active[] {
 async function runProvider(a: Active, query: string, count: number, categories?: string): Promise<Run> {
   if (count <= 0) return { ...a, results: [], outcome: emptyOutcome() }
   if (!takeQuota(a.provider.id, a.policy.monthlyQuota)) {
-    console.log(`  [search] ${a.provider.id} monthly quota (${a.policy.monthlyQuota}) reached — skipped`)
+    log.debug(`  [search] ${a.provider.id} monthly quota (${a.policy.monthlyQuota}) reached — skipped`)
     recordQuotaSkip(a.provider.id)
     return { ...a, results: [], outcome: emptyOutcome() }
   }
@@ -79,19 +80,19 @@ async function runFallback(
     // Check + decrement are synchronous (no await between), so parallel queries in
     // webSearchMulti cannot collectively exceed the cap.
     if (!budget || budget.fallbackRemaining <= 0) {
-      console.log(`  [search] fallback budget exhausted — skipping ${a.provider.id} for "${query}"`)
+      log.debug(`  [search] fallback budget exhausted — skipping ${a.provider.id} for "${query}"`)
       return null
     }
-    console.log(`  [search] ${a.provider.id} topping up "${query}": ${reason}`)
+    log.debug(`  [search] ${a.provider.id} topping up "${query}": ${reason}`)
     budget.fallbackRemaining--
     const left = budget.fallbackRemaining   // captured before await; parallel calls decrement concurrently
     const run = await runProvider(a, query, count)
     const first = !!niche && base.length >= count
     if (run.results.length) {
-      console.log(`  [search] fallback used — primaries ${base.length} + ${a.provider.id} ${run.results.length}${first ? ' (fallback first)' : ''}, ${left} left`)
+      log.debug(`  [search] fallback used — primaries ${base.length} + ${a.provider.id} ${run.results.length}${first ? ' (fallback first)' : ''}, ${left} left`)
       return { run, first }
     }
-    console.log(`  [search] ${a.provider.id} fallback empty, ${left} left for this request`)
+    log.debug(`  [search] ${a.provider.id} fallback empty, ${left} left for this request`)
   }
   return null
 }
@@ -106,12 +107,12 @@ export async function webSearch(
   // Check + decrement before the first await, so parallel queries cannot together exceed the cap.
   if (searchBudget) {
     if (searchBudget.queriesRemaining <= 0) {
-      console.log(`  [search] query limit for this request reached — skipping "${query}"`)
+      log.debug(`  [search] query limit for this request reached — skipping "${query}"`)
       return []
     }
     searchBudget.queriesRemaining--
     if (Number.isFinite(searchBudget.queriesRemaining)) {
-      console.log(`  [search] "${query}" — ${searchBudget.queriesRemaining} quer${searchBudget.queriesRemaining === 1 ? 'y' : 'ies'} left for this question`)
+      log.debug(`  [search] "${query}" — ${searchBudget.queriesRemaining} quer${searchBudget.queriesRemaining === 1 ? 'y' : 'ies'} left for this question`)
     }
   }
   const policy = await loadSearchPolicy()
@@ -156,7 +157,7 @@ export async function webSearchMulti(
   searchBudget?: SearchBudget,
 ): Promise<SearchResult[]> {
   const allowed = searchBudget ? queries.slice(0, Math.max(0, searchBudget.queriesRemaining)) : queries
-  if (allowed.length < queries.length) console.log(`  [search] query limit for this request — running ${allowed.length} of ${queries.length} queries`)
+  if (allowed.length < queries.length) log.debug(`  [search] query limit for this request — running ${allowed.length} of ${queries.length} queries`)
   // Interleaved, not concatenated: no query outranks another, and the list is cut to rerank_top_n.
   return interleaveBatches(await Promise.all(allowed.map(q => webSearch(q, countEach, categories, onEngineErrors, searchBudget))))
 }

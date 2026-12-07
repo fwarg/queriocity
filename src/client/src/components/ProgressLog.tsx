@@ -55,8 +55,8 @@ function label(step: LogStep, t: TFunction): string {
     case 'read':       return t('log.read', { hosts: step.hosts?.join(', ') ?? '' })
                               + (step.detail ? ` — ${step.detail}` : '')
     case 'search':     return n === 0 ? t('log.searchedWeb')
-                            : n > 1 ? t('log.searchedMore', { query: step.queries![0], count: n - 1 })
-                            : t('log.searched', { query: step.queries![0] })
+                            : n > 1 ? t('log.searchedMore', { query: step.queries?.[0] ?? '', count: n - 1 })
+                            : t('log.searched', { query: step.queries?.[0] ?? '' })
     case 'results':    return t('log.results', { count: step.count ?? 0 })
     case 'reason':     return step.total
                             ? t('log.thinkingStep', { index: step.index ?? 0, total: step.total })
@@ -97,14 +97,14 @@ function StepRow({ step }: { step: LogStep }) {
         </button>
         {open && (
           <span className="block pl-1 text-gray-600">
-            {step.queries!.map((q, i) => <span key={i} className="block truncate">&quot;{q}&quot;</span>)}
+            {step.queries?.map((q, i) => <span key={i} className="block truncate">&quot;{q}&quot;</span>)}
           </span>
         )}
       </span>
       {/* Pre-search runs before the stream opens and is reported after the fact, so its steps
           land back-to-back and would all read 0.0s. That time is already counted against the
           "Understanding your question" step they happened inside. */}
-      {(!done || step.endedAt! - step.startedAt >= 150) && <Elapsed from={step.startedAt} to={step.endedAt} />}
+      {(!done || (step.endedAt ?? step.startedAt) - step.startedAt >= 150) && <Elapsed from={step.startedAt} to={step.endedAt} />}
     </li>
   )
 }

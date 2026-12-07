@@ -10,6 +10,7 @@ import { runMonitorNow, computeNextRunAt } from '../lib/monitor-runner.ts'
 import { COLLECTION_HOLDS_NO_CHATS, isCollection, ownsSpace } from '../lib/ownership.ts'
 import { isSpaceLocked } from '../lib/space-lock.ts'
 import { MONITOR_MODES } from '../lib/chat-executor.ts'
+import { epochSeconds } from '../lib/epoch.ts'
 
 export const monitorsRouter = new Hono<AppEnv>()
 
@@ -28,10 +29,8 @@ const monitorBody = z.object({
   feedSources: z.array(z.string()).nullable().optional(),
 })
 
-function toUnix(d: Date | null | undefined): number | undefined {
-  if (!d) return undefined
-  return Math.floor(d.getTime() / 1000)
-}
+/** Absent rather than null in the JSON, which is what the client's optional fields expect. */
+const toUnix = (d: Date | null | undefined): number | undefined => epochSeconds(d) ?? undefined
 
 function serializeMonitor(m: typeof monitors.$inferSelect, subscribed?: boolean) {
   return {
@@ -49,7 +48,7 @@ function serializeMonitor(m: typeof monitors.$inferSelect, subscribed?: boolean)
     enabled: m.enabled,
     nextRunAt: toUnix(m.nextRunAt),
     lastRunAt: toUnix(m.lastRunAt),
-    createdAt: toUnix(m.createdAt)!,
+    createdAt: epochSeconds(m.createdAt),
     ...(subscribed !== undefined ? { subscribed } : {}),
   }
 }
@@ -93,7 +92,8 @@ monitorsRouter.post('/global', zValidator('json', monitorBody), async (c) => {
   })
 
   const row = await db.select().from(monitors).where(eq(monitors.id, id)).get()
-  return c.json(serializeMonitor(row!), 201)
+  if (!row) return c.json({ error: 'Not found' }, 404)
+  return c.json(serializeMonitor(row), 201)
 })
 
 // Admin: update global monitor — must be before /:id
@@ -203,7 +203,8 @@ monitorsRouter.post('/', zValidator('json', monitorBody), async (c) => {
   })
 
   const row = await db.select().from(monitors).where(eq(monitors.id, id)).get()
-  return c.json(serializeMonitor(row!), 201)
+  if (!row) return c.json({ error: 'Not found' }, 404)
+  return c.json(serializeMonitor(row), 201)
 })
 
 // Update own monitor
@@ -301,7 +302,7 @@ monitorsRouter.get('/:id/runs', async (c) => {
     id: r.id,
     monitorId: r.monitorId,
     sessionId: r.sessionId,
-    runAt: Math.floor((r.runAt as Date).getTime() / 1000),
+    runAt: epochSeconds(r.runAt as Date),
   })))
 })
 

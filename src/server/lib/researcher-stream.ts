@@ -1,7 +1,9 @@
 import type { TextStreamPart, ToolSet } from 'ai'
+import type { ChatEvent } from '../../shared/chat-events.ts'
 import type { SearchResult } from './search/index.ts'
 import type { ThinkExtractor } from './think-extractor.ts'
 import { stepEvent } from './progress.ts'
+import { log } from './log.ts'
 
 /** The SSE surface the drain needs. Kept minimal so non-interactive callers (the monitor
  *  executor) can pass `nullStream` instead of inventing a connection. */
@@ -52,8 +54,9 @@ export async function drainResearcherStream<TOOLS extends ToolSet>(
     maxSteps?: number
   },
 ): Promise<string> {
+  const thinking = (delta: string): ChatEvent => ({ type: 'thinking', delta })
   const emitThinking = (delta: string) =>
-    stream.writeSSE({ data: JSON.stringify({ type: 'thinking', delta }) })
+    stream.writeSSE({ data: JSON.stringify(thinking(delta)) })
 
   let textDeltaCount = 0, reasoningCount = 0, finishReason = 'unknown'
   let stepIndex = 0
@@ -82,10 +85,10 @@ export async function drainResearcherStream<TOOLS extends ToolSet>(
       await stream.writeSSE({ data: stepEvent({ kind: 'read', hosts: [host] }) })
       if (showThinking) await emitThinking(`\u{1F310} Reading: ${host}\n`)
     } else if (part.type === 'tool-call' && part.toolName === 'uploads_search') {
-      console.log(`  [uploads_search] query: ${JSON.stringify(toolArgs(part).query ?? '')}`)
+      log.debug(`  [uploads_search] query: ${JSON.stringify(toolArgs(part).query ?? '')}`)
     } else if (part.type === 'tool-result' && part.toolName === 'uploads_search') {
       const results = part.output as Array<{ filename?: string; content?: string }> | undefined
-      console.log(`  [uploads_search] returned ${results?.length ?? 0} chunks`)
+      log.debug(`  [uploads_search] returned ${results?.length ?? 0} chunks`)
     } else if (part.type === 'tool-call' && part.toolName === 'save_to_memory') {
       await stream.writeSSE({ data: stepEvent({ kind: 'memory' }) })
     } else if (part.type === 'tool-result' && part.toolName === 'web_search') {
@@ -120,7 +123,7 @@ export async function drainResearcherStream<TOOLS extends ToolSet>(
         await onText(part.text)
       }
     } else if (part.type === 'error') {
-      console.error('  [researcher] stream error:', part.error)
+      log.error('  [researcher] stream error:', part.error)
     }
   }
   if (extractor) {
@@ -131,6 +134,6 @@ export async function drainResearcherStream<TOOLS extends ToolSet>(
       await onText(text)
     }
   }
-  console.log(`  [drain] textDelta=${textDeltaCount} reasoning=${reasoningCount} finishReason=${finishReason}`)
+  log.info(`  [drain] textDelta=${textDeltaCount} reasoning=${reasoningCount} finishReason=${finishReason}`)
   return finishReason
 }

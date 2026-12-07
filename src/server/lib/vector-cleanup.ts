@@ -1,4 +1,5 @@
 import { sqlite } from './db.ts'
+import { log } from './log.ts'
 
 /** Deleting rows that own vectors, and sweeping up the vectors nothing owns any more.
  *
@@ -59,7 +60,7 @@ export function purgeOrphanVectors(): OrphanCounts {
   if (before.fileChunks === 0 && before.chatChunks === 0 && before.memoryVectors === 0) {
     // Reported even when clean, matching the image sweep: a cleanup that is silent on a good run
     // is indistinguishable from one that never ran.
-    console.log('  [vectors] orphan sweep — nothing to purge')
+    log.info('  [vectors] orphan sweep — nothing to purge')
     return before
   }
 
@@ -77,6 +78,6 @@ export function purgeOrphanVectors(): OrphanCounts {
         AND memory_id NOT IN (SELECT id FROM user_memories)`)
   })()
 
-  console.log(`  [vectors] purged orphans — ${before.fileChunks} file chunk(s), ${before.chatChunks} chat chunk(s), ${before.memoryVectors} memory vector(s)`)
+  log.info(`  [vectors] purged orphans — ${before.fileChunks} file chunk(s), ${before.chatChunks} chat chunk(s), ${before.memoryVectors} memory vector(s)`)
   return before
 }

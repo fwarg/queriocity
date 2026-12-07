@@ -145,7 +145,7 @@ function makeMdComponents(highlighted: string | null, onCitationClick: (key: str
               role="tooltip"
               className="pointer-events-none invisible group-hover:visible group-focus-within:visible opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity absolute left-0 bottom-full z-30 mb-1 w-72 max-w-[80vw] rounded border border-gray-700 bg-gray-900 p-2 text-left shadow-xl"
             >
-              <span className="block text-xs font-medium text-gray-100 line-clamp-2">{source ? (source.title || source.url) : fileSource!.title}</span>
+              <span className="block text-xs font-medium text-gray-100 line-clamp-2">{source ? (source.title || source.url) : fileSource?.title}</span>
               {source && <span className="mt-0.5 block truncate text-[10px] text-gray-500">{hostnameOf(source.url)}</span>}
               {source?.content && (
                 <span className="mt-1 block text-[11px] leading-snug text-gray-400 line-clamp-4">{source.content}</span>

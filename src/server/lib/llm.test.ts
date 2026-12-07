@@ -66,6 +66,13 @@ describe('modelTarget', () => {
     expect(modelTarget('small')).toMatchObject({ baseURL: 'http://small/v1', model: 'tiny', apiKey: 's', configured: true })
   }))
 
+  // docker's env_file sets the blank `SMALL_BASE_URL=` / `SMALL_MODEL=` lines of env.template to ''.
+  test('a role left blank borrows the chat model, as if unset', () => withEnv({
+    CHAT_BASE_URL: 'http://chat/v1', CHAT_MODEL: 'big', SMALL_BASE_URL: '', SMALL_MODEL: '', SMALL_PROVIDER: '',
+  }, () => {
+    expect(modelTarget('small')).toMatchObject({ provider: 'openai', baseURL: 'http://chat/v1', model: 'big', configured: false })
+  }))
+
   test('context tokens per role; thinking shares the chat limit', () => withEnv({
     CONTEXT_TOKEN_LIMIT: '32768', SMALL_MODEL_CONTEXT_TOKENS: '2048', EMBED_CONTEXT_TOKENS: 'junk',
   }, () => {

@@ -5,6 +5,8 @@
  *  reason documented at the top of searxng.ts (same directory). */
 
 import { emptyOutcome, type ProviderOutcome, type SearchProvider, type SearchResult } from '../types.ts'
+import { log } from '../../log.ts'
+import { envString, envInt } from '../../config.ts'
 
 const DEFAULT_TIMEOUT_MS = 3000
 // Request limits enforced by the spejaren API; longer values get a 422 instead of results.
@@ -33,8 +35,8 @@ interface SpejarenDocument {
   site?: { domain?: string | null } | null
 }
 
-const baseUrl = () => process.env.SPEJAREN_URL?.trim() || undefined
-const timeoutMs = () => parseInt(process.env.SPEJAREN_TIMEOUT_MS ?? '', 10) || DEFAULT_TIMEOUT_MS
+const baseUrl = () => envString('SPEJAREN_URL')
+const timeoutMs = () => envInt('SPEJAREN_TIMEOUT_MS', DEFAULT_TIMEOUT_MS, 1)
 
 /** True when a spejaren instance is configured. */
 export function isSpejarenEnabled(): boolean {
@@ -72,7 +74,7 @@ async function spejarenSearch(query: string, count: number, categories?: string)
     .filter((h): h is SpejarenHit & { url: string } => !!h.url)
     .map(toSearchResult)
   const ms = (performance.now() - start).toFixed(0)
-  console.log(`  [spejaren] q="${query}"${filter ? ` filter=${filter}` : ''} — ${ms}ms → ${results.length} results (${data.ranking ?? 'unknown'})`)
+  log.debug(`  [spejaren] q="${query}"${filter ? ` filter=${filter}` : ''} — ${ms}ms → ${results.length} results (${data.ranking ?? 'unknown'})`)
   return { results, engines: new Set(), errors: [], failed: false }
 }
 
@@ -96,19 +98,19 @@ async function apiGet<T>(path: string, params: Record<string, string>): Promise<
   // Relative to a slash-terminated base, so a reverse-proxy path prefix (…/spejaren/) survives.
   const url = new URL(path, base.endsWith('/') ? base : `${base}/`)
   for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v)
-  const key = process.env.SPEJAREN_API_KEY?.trim()
+  const key = envString('SPEJAREN_API_KEY')
   try {
     const res = await fetch(url, {
       headers: key ? { Authorization: `Bearer ${key}` } : {},
       signal: AbortSignal.timeout(timeoutMs()),
     })
     if (!res.ok) {
-      if (res.status !== 404) console.warn(`  [spejaren] ${path} → HTTP ${res.status}`)
+      if (res.status !== 404) log.warn(`  [spejaren] ${path} → HTTP ${res.status}`)
       return null
     }
     return await res.json() as T
   } catch (e) {
-    console.warn(`  [spejaren] ${path} failed: ${e instanceof Error ? e.message : e}`)
+    log.warn(`  [spejaren] ${path} failed: ${e instanceof Error ? e.message : e}`)
     return null
   }
 }

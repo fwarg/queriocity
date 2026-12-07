@@ -5,6 +5,8 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
 import { translate } from '@shared/i18n/index.ts'
 import type { TFunction } from '../lib/i18n.tsx'
 import type { LogStep } from '../components/ProgressLog.tsx'
+import type { DoneEvent } from '@shared/chat-events.ts'
+import type { StepKind } from '@shared/progress-step.ts'
 import { ChatRun, guardedView, answerFooter, type ChatChunk, type EgressApproval, type FocusMode } from './chat-run.ts'
 
 // No browser here: run animation frames immediately, and put the globals back for other files.
@@ -41,8 +43,8 @@ function harness(focusMode: FocusMode = 'balanced', question = 'What is a bee?',
   return { run, seen, liveSessionRef, rafRef, feed, current }
 }
 
-const step = (kind: string) => ({ type: 'status', text: kind, step: { kind } })
-const done = (extra: Record<string, unknown> = {}) => ({ type: 'done', sessionId: 's1', elapsedMs: 2500, userMessageId: 'u1', assistantMessageId: 'a1', ...extra })
+const step = (kind: StepKind): ChatChunk => ({ type: 'status', text: kind, step: { kind } })
+const done = (extra: Partial<DoneEvent> = {}): ChatChunk => ({ type: 'done', sessionId: 's1', elapsedMs: 2500, userMessageId: 'u1', assistantMessageId: 'a1', ...extra })
 
 describe('ChatRun', () => {
   test('streams text, ends the open step when the answer starts, and clears the status line', () => {
@@ -95,9 +97,9 @@ describe('ChatRun', () => {
     const { seen, feed } = harness()
     feed({ type: 'approval', id: 'p1', kind: 'fetch', target: 'https://x.example', reasons: ['r'], timeoutMs: 1000 })
     expect(seen.approval).toMatchObject({ id: 'p1', kind: 'fetch', target: 'https://x.example' })
-    feed({ type: 'approval_closed', id: 'other' })
+    feed({ type: 'approval_closed', id: 'other', allowed: false })
     expect(seen.approval?.id).toBe('p1')
-    feed({ type: 'approval_closed', id: 'p1' })
+    feed({ type: 'approval_closed', id: 'p1', allowed: false })
     expect(seen.approval).toBeNull()
   })
 
@@ -133,7 +135,7 @@ describe('ChatRun', () => {
 
   test('updates a document-reading step in place, and names the documents read in the footer', () => {
     const { seen, feed } = harness()
-    const docs = (index: number) => ({ type: 'status', text: '', step: { kind: 'documents', index, total: 3, update: index > 0 } })
+    const docs = (index: number): ChatChunk => ({ type: 'status', text: '', step: { kind: 'documents', index, total: 3, update: index > 0 } })
     feed(docs(0), docs(1), docs(2), { type: 'coverage', documents: 3, mode: 'extract', trimmed: true, irrelevant: 1 }, { type: 'text', delta: 'x' }, done())
     expect(seen.steps).toHaveLength(1)
     expect(seen.steps[0]).toMatchObject({ kind: 'documents', index: 2 })
@@ -154,7 +156,7 @@ describe('ChatRun', () => {
 
   test('puts a refused model pick in the footer', () => {
     const { seen, feed } = harness()
-    feed({ type: 'model_notice', reason: 'budget' }, { type: 'text', delta: 'x' }, done())
+    feed({ type: 'model_notice', reason: 'budget', message: 'Over budget.' }, { type: 'text', delta: 'x' }, done())
     expect(seen.answerTime).toContain(translate('en', 'modelNotice.budget'))
   })
 
@@ -215,7 +217,7 @@ describe('ChatRun', () => {
     feed(
       { type: 'status', text: 'Searching', step: { kind: 'search' } },
       { type: 'approval', id: 'p1', kind: 'fetch', target: 'https://x.example', reasons: ['r'], timeoutMs: 60000 },
-      { type: 'context', budgetChars: 100 },
+      { type: 'context', budgetChars: 100, systemChars: 0, pinnedChars: 0, historyChars: 0, summaryChars: 0, searchChars: 0, cut: 0, lostBefore: 0, pinnedTruncated: false },
     )
     expect(seen.status).toBe(translate('en', 'status.choosingMode'))
     expect(seen.approval).toBeNull()
@@ -225,7 +227,7 @@ describe('ChatRun', () => {
     expect(run.lastStatus).toBe(translate('en', 'status.choosingMode'))
     expect(run.logSteps.map(s => s.kind)).toEqual(['search'])
     expect(run.context).toMatchObject({ budgetChars: 100 })
-    feed({ type: 'approval_closed', id: 'p1' })
+    feed({ type: 'approval_closed', id: 'p1', allowed: false })
     expect(run.approval).toBeNull()
   })
 

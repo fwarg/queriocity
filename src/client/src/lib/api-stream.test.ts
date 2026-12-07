@@ -10,6 +10,7 @@
 
 import { describe, test, expect, afterEach } from 'bun:test'
 import { streamChat } from './api.ts'
+import type { ChatEvent } from '@shared/chat-events.ts'
 
 const realFetch = globalThis.fetch
 afterEach(() => { globalThis.fetch = realFetch })
@@ -26,8 +27,8 @@ function serveEvents(events: Array<Record<string, unknown>>) {
   }) as typeof fetch
 }
 
-const collect = async (gen: AsyncGenerator<{ type: string; [k: string]: unknown }>) => {
-  const out: Array<{ type: string; [k: string]: unknown }> = []
+const collect = async (gen: AsyncGenerator<ChatEvent>) => {
+  const out: ChatEvent[] = []
   for await (const chunk of gen) out.push(chunk)
   return out
 }

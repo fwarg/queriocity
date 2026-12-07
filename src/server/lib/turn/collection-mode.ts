@@ -4,6 +4,7 @@ import { withoutThinking } from '../files/collection-digests.ts'
 import { splitAttachments, type CollectionMode } from '../../../shared/context.ts'
 import { userQueryOf, documentSet, type TurnContext, type TurnSink } from './context.ts'
 import { collectionIndex } from './collection-agent.ts'
+import { log } from '../log.ts'
 
 /** Auto: the small model picks how a message reads the picked collections — one short call, before
  *  anything else is read. Said in the footer, so the user learns how it decides and can override. */
@@ -36,7 +37,7 @@ export async function collectionModeFor(ctx: TurnContext, sink: TurnSink): Promi
   if (asked !== 'auto') return asked
   await sink.emit({ type: 'status', text: 'Choosing how to read the collection…', statusKey: 'status.choosingMode' })
   const choice = await chooseMode(userQueryOf(ctx.msgs), ctx.collections.length, ctx.abortSignal)
-  console.log(`  [collection] auto chose ${choice.mode} — ${choice.reason}`)
+  log.info(`  [collection] auto chose ${choice.mode} — ${choice.reason}`)
   await sink.emit({ type: 'collection_mode', mode: choice.mode, reason: choice.reason })
   return choice.mode
 }
@@ -56,7 +57,7 @@ export async function chooseMode(message: string, collections: number, abortSign
     return parseChoice(withoutThinking(reply))
   } catch (e) {
     if (abortSignal?.aborted) throw e
-    console.error('  [collection] auto choice failed, using excerpts:', e)
+    log.error('  [collection] auto choice failed, using excerpts:', e)
     return { mode: 'excerpts', reason: 'the choice could not be made' }
   }
 }

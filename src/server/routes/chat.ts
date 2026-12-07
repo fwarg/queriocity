@@ -14,6 +14,7 @@ import { hasTrustedSearch } from '../lib/search/index.ts'
 import { getFlashModel } from '../lib/llm.ts'
 import { resolveTurnModels, modelChoices, answerModelOf, attachAnswer, pickedModelOf, type ResolvedModels } from '../lib/cloud-models.ts'
 import type { AnswerModel } from '../../shared/llm-catalogue.ts'
+import type { ChatEvent, WireFileSource, WireSource } from '../../shared/chat-events.ts'
 import { extractMemoriesPostHoc, toMemorySources } from '../lib/memory/index.ts'
 import { ownedCollectionIds, ownedResourceIds } from '../lib/files/collections.ts'
 import { initialChatTitle, refineChatTitle, type InitialTitle } from '../lib/chat-title.ts'
@@ -35,7 +36,8 @@ import {
 import { deleteSupersededImages } from '../lib/image-store.ts'
 import { linkNotesToAnswer } from '../lib/files/agent-notes.ts'
 import { TraceRecorder, saveTrace, markRegenerated } from '../lib/feedback.ts'
-import { runTurn, createSink, toSearxngCategories, userQueryOf, documentSet, KEEPALIVE_INTERVAL_MS, type TurnContext } from '../lib/turn/index.ts'
+import { runTurn, createSink, writeEvent, toSearxngCategories, userQueryOf, documentSet, KEEPALIVE_INTERVAL_MS, type TurnContext } from '../lib/turn/index.ts'
+import { log } from '../lib/log.ts'
 
 
 // Content is generously bounded rather than tightly: a user message can carry an inlined
@@ -118,7 +120,7 @@ chatRouter.post('/suggest', rateLimitByUser(suggestLimiter, 'suggest'), zValidat
   } catch (e) {
     if (c.req.raw.signal.aborted) return c.json([])
     // Autocomplete is optional; a timeout is routine and doesn't warrant a full stack dump.
-    console.warn(`  [suggest] skipped: ${e instanceof Error ? e.message : e}`)
+    log.warn(`  [suggest] skipped: ${e instanceof Error ? e.message : e}`)
   }
   return c.json([])
 })
@@ -158,7 +160,7 @@ chatRouter.post('/related', rateLimitByUser(suggestLimiter, 'related'), zValidat
       }
     }
   } catch (e) {
-    console.error('[related]', e instanceof Error ? e.message : e)
+    log.error('[related]', e instanceof Error ? e.message : e)
   }
   return c.json([])
 })
@@ -174,7 +176,7 @@ chatRouter.get('/resume/:sessionId', async (c) => {
 
   cancelAbandon(run)
   let index = Math.max(0, parseInt(c.req.query('from') ?? '0', 10) || 0)
-  console.log(`  [stream] client resumed session ${sessionId} from event ${index}/${run.events.length}`)
+  log.debug(`  [stream] client resumed session ${sessionId} from event ${index}/${run.events.length}`)
 
   c.header('X-Accel-Buffering', 'no')
   return streamSSE(c, async (stream) => {
@@ -191,7 +193,7 @@ chatRouter.get('/resume/:sessionId', async (c) => {
         if (pending.type === 'approval' && pending.id) {
           const left = approvalTimeLeft(run, pending.id)
           if (left !== null) {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'approval_time', id: pending.id, timeoutMs: left }) })
+            await writeEvent(stream, { type: 'approval_time', id: pending.id, timeoutMs: left })
           }
         }
       }
@@ -199,7 +201,7 @@ chatRouter.get('/resume/:sessionId', async (c) => {
       // Returns early on a new event; the timeout doubles as the keepalive tick.
       await waitForEvents(run, index, KEEPALIVE_INTERVAL_MS)
       if (index >= run.events.length && !run.done) {
-        await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) })
+        await writeEvent(stream, { type: 'ping' })
       }
     }
   })
@@ -249,13 +251,13 @@ chatRouter.post('/', rateLimitByUser(chatLimiter, 'chat'), zValidator('json', ch
   if (locked && focusMode === 'image') {
     return c.json({ error: 'Image generation is unavailable in a locked chat — it would send the prompt to the diffusion server.', code: 'image_locked' }, 409)
   }
-  if (locked) console.log(`  [lock] locked turn — no ${await hasTrustedSearch() ? 'web search beyond trusted providers' : 'web search'}, URL fetching, image generation or cloud models`)
+  if (locked) log.info(`  [lock] locked turn — no ${await hasTrustedSearch() ? 'web search beyond trusted providers' : 'web search'}, URL fetching, image generation or cloud models`)
   // A locked turn in an unlocked space must not leave what it read in that space's memory or
   // history index, which the space's other, unlocked chats read.
   const spaceWrites = !locked || spaceLocked
 
   const lastUserContent = userQueryOf(msgs)
-  console.log(`\n━━━ [${focusMode}] ${lastUserContent.slice(0, 100).replace(/\n/g, ' ')}`)
+  log.info(`\n━━━ [${focusMode}] ${lastUserContent.slice(0, 100).replace(/\n/g, ' ')}`)
 
   // Settings are read once here rather than per branch: the cache key depends on the custom
   // prompt, so a personalised answer can never be served to a different user or context.
@@ -332,7 +334,7 @@ chatRouter.post('/', rateLimitByUser(chatLimiter, 'chat'), zValidator('json', ch
     // writing its own prose into the answer body: finishTurn stores nothing of such a turn, so the
     // client keeps the question on screen with this as the standing reason and a retry beside it.
     if (!aborted && !result.content.trim()) {
-      console.error(`  [chat] ${focusMode} produced no answer text — reporting the turn as failed`)
+      log.error(`  [chat] ${focusMode} produced no answer text — reporting the turn as failed`)
       await sink.emit({ type: 'answer_failed', text: 'The model returned no answer text. Try again or restart the model server.', statusKey: 'answer.emptyResponse' })
     }
     // Without this a failing cloud model reads as an empty answer; the provider's own words say why.
@@ -368,7 +370,7 @@ function traceRecorder(ctx: TurnContext, recipe: string | undefined, ephemeral?:
 }
 
 /** Which model answers, or why the pick was refused; sent right after `session`. */
-function modelEvents(resolved: ResolvedModels): Array<{ type: string; [k: string]: unknown }> {
+function modelEvents(resolved: ResolvedModels): ChatEvent[] {
   if (resolved.fallback) return [{ type: 'model_notice', ...resolved.fallback }]
   const model = pickedModelOf(resolved)
   return model ? [{ type: 'model', ...model }] : []
@@ -396,11 +398,11 @@ async function turnLock(
 
 /** Emits a cached answer with the same events and tail as a generated one. */
 async function replayCached(out: SSEStream, cached: CachedAnswer, tail: Omit<TurnTail, 'fullContent' | 'sources' | 'fileSources'>, resolved: ResolvedModels) {
-  await out.writeSSE({ data: JSON.stringify({ type: 'session', sessionId: tail.sid }) })
-  for (const event of modelEvents(resolved)) await out.writeSSE({ data: JSON.stringify(event) })
-  await out.writeSSE({ data: JSON.stringify({ type: 'text', delta: cached.content }) })
-  if (cached.sources.length) await out.writeSSE({ data: JSON.stringify({ type: 'sources', sources: cached.sources }) })
-  if (cached.fileSources.length) await out.writeSSE({ data: JSON.stringify({ type: 'file_sources', sources: cached.fileSources }) })
+  await writeEvent(out, { type: 'session', sessionId: tail.sid })
+  for (const event of modelEvents(resolved)) await writeEvent(out, event)
+  await writeEvent(out, { type: 'text', delta: cached.content })
+  if (cached.sources.length) await writeEvent(out, { type: 'sources', sources: cached.sources })
+  if (cached.fileSources.length) await writeEvent(out, { type: 'file_sources', sources: cached.fileSources })
   await finishTurn(out, { ...tail, fullContent: cached.content, sources: cached.sources, fileSources: cached.fileSources })
 }
 
@@ -411,13 +413,13 @@ async function replayCached(out: SSEStream, cached: CachedAnswer, tail: Omit<Tur
  *  other than an explicit Allow resolves to false. */
 const approvalRequester = (run: LiveRun, out: SSEStream) => async (req: EgressApprovalRequest): Promise<boolean> => {
   const id = randomUUID()
-  await out.writeSSE({ data: JSON.stringify({
+  await writeEvent(out, {
     type: 'approval', id, kind: req.kind, target: req.target,
     reasons: req.reasons, timeoutMs: APPROVAL_TIMEOUT_MS,
-  }) })
+  })
   const allowed = await awaitApproval(run, id)
-  console.log(`  [egress] ${req.kind} ${allowed ? 'allowed' : 'refused'} by user — ${req.target.slice(0, 120)}`)
-  await out.writeSSE({ data: JSON.stringify({ type: 'approval_closed', id, allowed }) })
+  log.info(`  [egress] ${req.kind} ${allowed ? 'allowed' : 'refused'} by user — ${req.target.slice(0, 120)}`)
+  await writeEvent(out, { type: 'approval_closed', id, allowed })
   return allowed
 }
 
@@ -426,8 +428,8 @@ const approvalRequester = (run: LiveRun, out: SSEStream) => async (req: EgressAp
  *  citation dead. Same for `fileSources` and `[F1]`/`[C1]`. */
 interface CachedAnswer {
   content: string
-  sources: unknown[]
-  fileSources: unknown[]
+  sources: WireSource[]
+  fileSources: WireFileSource[]
 }
 
 /** What the common tail needs to persist a turn. */
@@ -436,8 +438,8 @@ interface TurnTail {
   userId: string
   msgs: Array<{ role: 'user' | 'assistant'; content: string }>
   fullContent: string
-  sources: unknown[]
-  fileSources: unknown[]
+  sources: WireSource[]
+  fileSources: WireFileSource[]
   spaceId?: string
   regenerate?: boolean
   questionId?: string
@@ -477,20 +479,20 @@ async function finishTurn(out: SSEStream, {
   // so the retry that follows would insert it a second time; the client keeps it on screen instead,
   // with the reason and a retry beside it. `aborted` needs no test of its own for that.
   if (ephemeral || !fullContent.trim()) {
-    if (!ephemeral) console.log(`  [chat] nothing stored for ${sid} (${aborted ? 'stopped' : 'no answer'})`)
+    if (!ephemeral) log.info(`  [chat] nothing stored for ${sid} (${aborted ? 'stopped' : 'no answer'})`)
     // The unanswered question stays on the client's screen, confidential text included, so the lock
     // outlives the turn — except one the user stopped, whose question is withdrawn. A new chat has no
     // row to lock; there the client resends the attachments of its unstored questions instead.
     const lockedRow = lockedBy && !ephemeral && !aborted
       ? await db.update(chatSessions).set({ locked: true, lockedBy: JSON.stringify(lockedBy) }).where(eq(chatSessions.id, sid)).returning({ id: chatSessions.id })
       : []
-    await out.writeSSE({ data: JSON.stringify({ type: 'done', sessionId: sid, elapsedMs, ...(model && { model }), ...(lockedRow.length && { chatLocked: true, lockedBy }) }) })
+    await writeEvent(out, { type: 'done', sessionId: sid, elapsedMs, ...(model && { model }), ...(lockedRow.length && { chatLocked: true, lockedBy }) })
     return
   }
   const stored = discarded() ? null : await persistMessage(sid, userId, msgs, fullContent, sources, fileSources, initial, existing, spaceId, regenerate, questionId, model)
   if (!stored) {
-    console.log(`  [chat] ${sid} was deleted while answering — nothing stored`)
-    await out.writeSSE({ data: JSON.stringify({ type: 'done', sessionId: sid, elapsedMs }) })
+    log.info(`  [chat] ${sid} was deleted while answering — nothing stored`)
+    await writeEvent(out, { type: 'done', sessionId: sid, elapsedMs })
     return
   }
   const { title, titlePending, supersededAnswer, userMessageId, assistantMessageId } = stored
@@ -499,12 +501,12 @@ async function finishTurn(out: SSEStream, {
   if (context) await db.update(chatSessions).set({ contextReport: JSON.stringify(context) }).where(eq(chatSessions.id, sid))
   // The stored ids let the client pin these messages without reloading the chat.
   // The model again, now with the hosting provider the calls reported, for the live answer's badge.
-  await out.writeSSE({ data: JSON.stringify({ type: 'done', sessionId: sid, title, elapsedMs, userMessageId, assistantMessageId, ...(titlePending && { titlePending }), ...(model && { model }), ...(lockedBy && { chatLocked: true, lockedBy }) }) })
+  await writeEvent(out, { type: 'done', sessionId: sid, title, elapsedMs, userMessageId, assistantMessageId, ...(titlePending && { titlePending }), ...(model && { model }), ...(lockedBy && { chatLocked: true, lockedBy }) })
   // Outside the spaceId block below: a regenerate strands its predecessor's image whether or not
   // the chat belongs to a space. Fire-and-forget, as the chat-delete path does — a failed unlink
   // costs a stray file the startup sweep will collect, and must not fail the turn.
   if (supersededAnswer) {
-    deleteSupersededImages(supersededAnswer, fullContent).catch(e => console.error('[image] superseded cleanup failed:', e))
+    deleteSupersededImages(supersededAnswer, fullContent).catch(e => log.error('[image] superseded cleanup failed:', e))
   }
   if (spaceId && spaceWrites) {
     // Indexing is content-addressed and idempotent, so re-running it for the same question costs
@@ -514,8 +516,8 @@ async function finishTurn(out: SSEStream, {
     // `sources` is this turn's reference list, ordered so index N-1 is the page cited as [N] — the
     // extractor maps a note's [N] markers straight onto it.
     extractMemoriesPostHoc(spaceId, sid, lastUserContent, fullContent, toMemorySources(sources))
-      .catch(e => console.error('[memory]', e))
-    indexContents(sid, [lastUserContent, fullContent].filter(Boolean)).catch(e => console.error('[chat-index]', e))
+      .catch(e => log.error('[memory]', e))
+    indexContents(sid, [lastUserContent, fullContent].filter(Boolean)).catch(e => log.error('[chat-index]', e))
   }
 }
 
@@ -565,7 +567,7 @@ export function recordingStream(stream: SSEStreamingApi, run: LiveRun): SSEStrea
     },
     ping: async () => {
       try {
-        await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) })
+        await writeEvent(stream, { type: 'ping' })
       } catch {
         // Client is gone; nothing to buffer — the next real event carries the state.
       }
@@ -595,8 +597,8 @@ async function persistMessage(
   userId: string,
   msgs: Array<{ role: 'user' | 'assistant'; content: string }>,
   assistantContent: string,
-  sources: unknown[],
-  fileSources: unknown[],
+  sources: WireSource[],
+  fileSources: WireFileSource[],
   initial: InitialTitle,
   existing: boolean,
   spaceId?: string,

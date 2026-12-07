@@ -1,5 +1,6 @@
 import { sqlite } from '../db.ts'
 import { rerankScores } from '../reranker.ts'
+import { log } from '../log.ts'
 
 /** Resources similar in content to a given one, from the chunk vectors already stored for retrieval.
  *
@@ -104,7 +105,7 @@ async function selectRelated(fileId: string, candidates: Array<[string, number]>
     return reranked.filter(([, s]) => s >= t.minRelevance)
       .sort((a, b) => b[1] - a[1]).slice(0, RELATED_LIMIT).map(([id]) => id)
   }
-  if (candidates.length) console.log(`  [related] similarities: [${candidates.map(([, s]) => s.toFixed(3)).join(', ')}] (min ${t.minSimilarity})`)
+  if (candidates.length) log.debug(`  [related] similarities: [${candidates.map(([, s]) => s.toFixed(3)).join(', ')}] (min ${t.minSimilarity})`)
   return candidates.filter(([, s]) => s >= t.minSimilarity).slice(0, RELATED_LIMIT).map(([id]) => id)
 }
 
@@ -164,7 +165,7 @@ export async function similarityReport(userId: string): Promise<{ pairs: Similar
     const candidates = nearestResources(userId, id, vector).filter(([other]) => titles.has(other))
     const relevance = new Map(await rerankCandidates(id, candidates) ?? [])
     for (const [other, cosine] of candidates) {
-      pairs.push({ from: { id, title: filename }, to: { id: other, title: titles.get(other)! }, cosine, relevance: relevance.get(other) ?? null })
+      pairs.push({ from: { id, title: filename }, to: { id: other, title: titles.get(other) ?? '' }, cosine, relevance: relevance.get(other) ?? null })
     }
   }
   pairs.sort((a, b) => (b.relevance ?? -1) - (a.relevance ?? -1) || b.cosine - a.cosine)

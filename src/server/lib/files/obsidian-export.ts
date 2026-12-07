@@ -121,7 +121,7 @@ function ownerActor(userId: string): string {
 function indexEntries(rows: Row[], names: string[], sessions: ChatRow[], chatName: Map<string, string>): ZipEntry[] {
   const items = [
     ...rows.map((r, i) => ({ folder: folderOf(r), name: names[i], title: r.title, description: r.summary ?? undefined })),
-    ...sessions.map(c => ({ folder: 'Chats', name: chatName.get(c.id)!, title: c.title })),
+    ...sessions.map(c => ({ folder: 'Chats', name: chatName.get(c.id) ?? c.id, title: c.title })),
   ]
   return okfIndexes(items).map(({ path, text }) => ({ path, data: encoder.encode(text) }))
 }
@@ -149,7 +149,7 @@ function resourceEntries(userId: string, rows: Row[], names: string[], chatName:
       source: r.origin ?? undefined,
       // OKF claims `type` for the kind of concept, so the MIME type moves aside there.
       [okfOwner ? 'mime_type' : 'type']: r.kind === 'note' ? undefined : r.mimeType,
-      derived_from: derived ? (okfOwner ? linkTarget(pathById.get(r.derivedFrom!)!) : `[[${derived}]]`) : undefined,
+      derived_from: derived ? (okfOwner ? linkTarget(pathById.get(r.derivedFrom ?? '') ?? `${derived}.md`) : `[[${derived}]]`) : undefined,
       saved_from_chat: linkedChat ? (okfOwner ? linkTarget(`Chats/${linkedChat}.md`) : `[[${linkedChat}]]`) : r.originSessionId ? chats.get(r.originSessionId) : undefined,
       summary: r.kind === 'note' || okfOwner ? undefined : r.summary ?? undefined,
       ...(okfOwner ? okfFields(r, r.body ?? '', okfOwner, paths) : {}),

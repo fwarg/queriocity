@@ -3,6 +3,7 @@ import { embedText } from '../embeddings.ts'
 import { rerank, rerankEnabled } from '../reranker.ts'
 import { ragTopK, ragMinSimilarity } from '../rag-settings.ts'
 import { withoutConfidential, confidentialSql, trackingLeftOut, noteLeftOut } from './confidential.ts'
+import { log } from '../log.ts'
 
 export interface ChunkResult {
   chunkId: string
@@ -21,7 +22,7 @@ export interface ChunkResult {
 export function aboveSimilarity<T extends { similarity: number }>(rows: T[], floor: number, label: string): T[] {
   if (floor <= 0 || !rows.length) return rows
   const kept = rows.filter(r => r.similarity >= floor)
-  console.log(`  [${label}] similarities: [${rows.map(r => r.similarity.toFixed(3)).join(', ')}] (floor ${floor}) → ${kept.length}/${rows.length} kept`)
+  log.info(`  [${label}] similarities: [${rows.map(r => r.similarity.toFixed(3)).join(', ')}] (floor ${floor}) → ${kept.length}/${rows.length} kept`)
   return kept
 }
 

@@ -1,10 +1,12 @@
 import type { Context, MiddlewareHandler } from 'hono'
 import { getConnInfo } from 'hono/bun'
 import type { AppEnv } from '../middleware/auth.ts'
+import { log } from './log.ts'
+import { config } from './config.ts'
 
 // Only trust X-Forwarded-For when a reverse proxy is known to set it. Without this, any
 // client can forge the header and get its own rate-limit bucket per request.
-const TRUST_PROXY = process.env.TRUST_PROXY === 'true'
+const TRUST_PROXY = config.trustProxy
 const MAX_TRACKED_KEYS = 10_000
 
 interface Window { count: number; resetAt: number }
@@ -61,26 +63,25 @@ export function warnIfProxyUntrusted(c: Context): void {
   if (TRUST_PROXY || warnedAboutProxy) return
   if (!c.req.header('x-forwarded-for')) return
   warnedAboutProxy = true
-  console.warn('[rate-limit] X-Forwarded-For received but TRUST_PROXY is not set — rate limits are keyed on the proxy\'s address, so all users share one bucket. Set TRUST_PROXY=true when running behind nginx.')
+  log.warn('[rate-limit] X-Forwarded-For received but TRUST_PROXY is not set — rate limits are keyed on the proxy\'s address, so all users share one bucket. Set TRUST_PROXY=true when running behind nginx.')
 }
 let warnedAboutProxy = false
 
-const perMinute = (envVar: string, fallback: number) =>
-  new RateLimiter(parseInt(process.env[envVar] ?? String(fallback), 10), 60_000)
+const perMinute = (limit: number) => new RateLimiter(limit, 60_000)
 
 /** Per-user limits on the endpoints that cost real model/browser time. 0 disables a limit. */
-export const chatLimiter = perMinute('RATE_LIMIT_CHAT_PER_MIN', 30)
-export const suggestLimiter = perMinute('RATE_LIMIT_SUGGEST_PER_MIN', 60)
-export const ingestLimiter = perMinute('RATE_LIMIT_INGEST_PER_MIN', 10)
+export const chatLimiter = perMinute(config.rateLimitChatPerMin)
+export const suggestLimiter = perMinute(config.rateLimitSuggestPerMin)
+export const ingestLimiter = perMinute(config.rateLimitIngestPerMin)
 /** Fixed: admins only, so it is a brake on a stolen admin session or a runaway script. */
-export const inviteLimiter = new RateLimiter(20, 60_000)
+export const inviteLimiter = perMinute(20)
 
 /** Middleware form, keyed on the authenticated user — must run after authMiddleware. */
 export function rateLimitByUser(limiter: RateLimiter, label: string): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     const userId = c.get('userId')
     if (!limiter.check(userId)) {
-      console.warn(`  [rate-limit] ${label} throttled for user ${userId}`)
+      log.warn(`  [rate-limit] ${label} throttled for user ${userId}`)
       return c.json({ error: 'Too many requests. Please slow down.' }, 429)
     }
     await next()

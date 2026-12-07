@@ -1,6 +1,7 @@
 import { generateText } from 'ai'
 import { sqlite, getAppSettingSync } from './db.ts'
 import { getSmallModel } from './llm.ts'
+import { log } from './log.ts'
 
 /** Chat titles: built from the first question and what the chat reads, at no cost; then, only when
  *  that title is weak, replaced by the small model's from the first exchange (`refineChatTitle`). */
@@ -111,15 +112,15 @@ export async function refineChatTitle(sessionId: string, userId: string): Promis
     })
     const topic = cleanTitle(text)
     if (!topic) {
-      console.log(`  [title] unusable reply ${JSON.stringify(text.trim().slice(0, 80))} — keeping ${JSON.stringify(claimed.title)}`)
+      log.info(`  [title] unusable reply ${JSON.stringify(text.trim().slice(0, 80))} — keeping ${JSON.stringify(claimed.title)}`)
       return claimed.title
     }
     const room = SESSION_TITLE_MAX - (claimed.scope ? claimed.scope.length + 2 : 0)
     const title = (claimed.scope ? `${claimed.scope}: ` : '') + cutAtWord(topic, room)
     sqlite.run('UPDATE chat_sessions SET title = ? WHERE id = ? AND title = ?', [title, sessionId, claimed.title])
-    console.log(`  [title] ${JSON.stringify(claimed.title)} → ${JSON.stringify(title)}`)
+    log.info(`  [title] ${JSON.stringify(claimed.title)} → ${JSON.stringify(title)}`)
   } catch (e) {
-    console.error('  [title] failed:', e)
+    log.error('  [title] failed:', e)
   }
   return current()
 }

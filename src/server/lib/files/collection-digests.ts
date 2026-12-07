@@ -7,6 +7,7 @@ import { meterBudgetChars } from '../trim-messages.ts'
 import { ThinkExtractor } from '../think-extractor.ts'
 import { LANGUAGE_RULE } from './transforms.ts'
 import type { CollectionDoc } from './collection-coverage.ts'
+import { log } from '../log.ts'
 
 /** Generic per-document digests: what a document is, claims, method, results, strengths and
  *  weaknesses, the same whatever the question. Cached per document and model, shown on the resource
@@ -53,7 +54,7 @@ export async function digestOf(doc: CollectionDoc, model: ModelTarget, abortSign
     return digest
   } catch (e) {
     if (abortSignal?.aborted) throw e
-    console.error(`  [coverage] digest of ${doc.filename} failed:`, e)
+    log.error(`  [coverage] digest of ${doc.filename} failed:`, e)
     return doc.text.slice(0, DIGEST_MAX_CHARS) + '…'
   }
 }

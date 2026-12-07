@@ -2,6 +2,7 @@ import { streamText } from 'ai'
 import { languageModel, outputCap, researchMaxTokens, type ModelTarget } from './llm.ts'
 import { contextCharBudget } from './trim-messages.ts'
 import type { SearchResult } from './search/index.ts'
+import { log } from './log.ts'
 
 /** Output: the research report as Markdown streamed to the user, citing the numbered results as [N]. */
 const WRITER_SYSTEM = `You are a research writer. Given the research results, write a well-structured report.
@@ -84,7 +85,7 @@ export function runWriter(
   const budget = contextCharBudget(ctxLimit) - system.length - notesBlock.length - question.length - 'Research results:\n'.length
   const { block: sourcesBlock, used } = fitSources(sources, Math.max(0, budget))
   if (used < sources.length) {
-    console.warn(`  [writer] sources trimmed to fit context: ${used}/${sources.length} kept (budget ${Math.max(0, budget)}c)`)
+    log.warn(`  [writer] sources trimmed to fit context: ${used}/${sources.length} kept (budget ${Math.max(0, budget)}c)`)
   }
 
   const userContent = `Research results:\n${sourcesBlock}${notesBlock}${question}`

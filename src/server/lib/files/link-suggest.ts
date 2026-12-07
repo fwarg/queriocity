@@ -4,6 +4,7 @@ import { getSmallModel, SMALL_MODEL_INPUT_CHARS } from '../llm.ts'
 import { relatedResources, type RelatedThresholds } from './related.ts'
 import { addSeeAlso, saveNote } from './notes.ts'
 import { wikilinkFor } from '../../../shared/wikilinks.ts'
+import { log } from '../log.ts'
 
 /** AI-suggested links for a note. Candidates are its similar resources (embeddings, reranked and
  *  thresholded, as in "Similar content"); the small model then picks the ones worth linking and,
@@ -38,7 +39,7 @@ export async function suggestLinks(userId: string, noteId: string, thresholds: R
   if (!candidates.length) return []
 
   const picked = await pickWithModel(note, candidates).catch(e => {
-    console.warn(`  [links] suggestion model failed, offering similar content as is: ${e instanceof Error ? e.message : e}`)
+    log.warn(`  [links] suggestion model failed, offering similar content as is: ${e instanceof Error ? e.message : e}`)
     return null
   })
   // Without a usable model answer, the similar resources themselves are the suggestions.
@@ -95,8 +96,8 @@ export async function acceptLink(userId: string, noteId: string, targetId: strin
   const target = sqlite.query('SELECT filename AS title FROM uploaded_files WHERE id = ? AND user_id = ?').get(targetId, userId) as { title: string } | null
   if (!note || !target) throw new Error('Not found')
   const at = phrase ? findPhrase(note.body, phrase) : -1
-  if (at < 0) return addSeeAlso(userId, noteId, targetId, heading)
-  const found = note.body.slice(at, at + phrase!.length)
+  if (!phrase || at < 0) return addSeeAlso(userId, noteId, targetId, heading)
+  const found = note.body.slice(at, at + phrase.length)
   const link = found.toLowerCase() === target.title.trim().toLowerCase()
     ? wikilinkFor(target.title)
     : `${wikilinkFor(target.title).slice(0, -2)}|${found.replace(/[[\]|]/g, ' ')}]]`

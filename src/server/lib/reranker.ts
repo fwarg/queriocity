@@ -1,20 +1,25 @@
 import { getNumberSetting } from './db.ts'
+import { log } from './log.ts'
+import { config, envString } from './config.ts'
 
 // Read per call rather than at load, like the model config in llm.ts, so the env in force is the
 // one used — a test configuring a fake reranker cannot be outrun by another file importing first.
 const rerankConfig = () => ({
-  url: process.env.RERANK_BASE_URL ?? process.env.BASE_URL,
-  model: process.env.RERANK_MODEL,
+  url: rerankBaseUrl(),
+  model: envString('RERANK_MODEL'),
   // Falls back to CHAT_API_KEY, mirroring EMBED/SMALL/THINKING in llm.ts, then to a
   // placeholder for a keyless local server. Needed when the reranker is reached
   // through an authenticated gateway (e.g. LiteLLM with a master key set).
-  apiKey: process.env.RERANK_API_KEY ?? process.env.CHAT_API_KEY ?? 'none',
+  apiKey: envString('RERANK_API_KEY') ?? envString('CHAT_API_KEY') ?? 'none',
 })
 
-export const rerankEnabled = (): boolean => !!process.env.RERANK_MODEL
+/** The reranker's endpoint; it shares BASE_URL with the models when it has none of its own. */
+export const rerankBaseUrl = (): string | undefined => envString('RERANK_BASE_URL') ?? envString('BASE_URL')
+
+export const rerankEnabled = (): boolean => !!envString('RERANK_MODEL')
 // Reranking is an optimisation, and the caller already falls back to the original order,
 // so a slow reranker should give up quickly rather than delay the answer.
-const RERANK_TIMEOUT_MS = parseInt(process.env.RERANK_TIMEOUT_MS ?? '30000', 10)
+const RERANK_TIMEOUT_MS = config.rerankTimeoutMs
 
 // A cross-encoder concatenates query + document into one sequence for scoring. A document long
 // enough to push that past the server's physical batch size fails — and observed in practice
@@ -22,7 +27,7 @@ const RERANK_TIMEOUT_MS = parseInt(process.env.RERANK_TIMEOUT_MS ?? '30000', 10)
 // back as an HTTP error, so every candidate in the request loses ranking, not just the long one.
 // 1200 chars (~300 tokens at the usual ~4 chars/token) leaves headroom under common 512-token
 // batch configs for the query text and the reranker's own prompt template.
-const RERANK_MAX_DOC_CHARS = parseInt(process.env.RERANK_MAX_INPUT_CHARS ?? '', 10) || 1200
+const RERANK_MAX_DOC_CHARS = config.rerankMaxInputChars
 
 /** Orders search results by relevance, best-first, and prunes to the configured `rerank_top_n`.
  *  Without a reranker (or when it fails) the order is kept and the prune still applies, so callers
@@ -33,13 +38,13 @@ export async function rerankSearchResults<T extends { content: string }>(query: 
   if (results.length === 0 || !query) return results
   if (!rerankEnabled()) {
     const n = await getNumberSetting('rerank_top_n', 15)
-    if (results.length > n) console.log(`  [search] no reranker: ${results.length} → ${n} sources in search order`)
+    if (results.length > n) log.debug(`  [search] no reranker: ${results.length} → ${n} sources in search order`)
     return results.slice(0, n)
   }
   const t = performance.now()
   const indices = await rerank(query, results.map(r => r.content))
   const ranked = indices.map(i => results[i]).filter(Boolean)
-  console.log(`  [reranker] ${results.length} → ${ranked.length} sources in ${Math.round(performance.now() - t)}ms`)
+  log.debug(`  [reranker] ${results.length} → ${ranked.length} sources in ${Math.round(performance.now() - t)}ms`)
   return ranked
 }
 
@@ -85,7 +90,7 @@ export async function rerankScores(query: string, documents: string[], floor?: n
   if (!rerankEnabled() || documents.length === 0) return null
   const { truncated, numTruncated } = truncateForRerank(documents, RERANK_MAX_DOC_CHARS)
   if (numTruncated > 0) {
-    console.warn(`  [reranker] truncated ${numTruncated}/${documents.length} documents to ${RERANK_MAX_DOC_CHARS} chars to stay under the server's batch size`)
+    log.warn(`  [reranker] truncated ${numTruncated}/${documents.length} documents to ${RERANK_MAX_DOC_CHARS} chars to stay under the server's batch size`)
   }
   const { url, model, apiKey } = rerankConfig()
   try {
@@ -101,12 +106,12 @@ export async function rerankScores(query: string, documents: string[], floor?: n
     // Scores, best-first — logged (not just kept/dropped counts) so a real relevance floor can be
     // picked from observed distributions instead of guessed at.
     const sorted = results.map(r => r.relevance_score).sort((a, b) => b - a).map(v => v.toFixed(3))
-    console.log(`  [reranker] "${query.slice(0, 60)}" scores: [${sorted.join(', ')}]${floor != null ? ` (floor ${floor})` : ''}`)
+    log.debug(`  [reranker] "${query.slice(0, 60)}" scores: [${sorted.join(', ')}]${floor != null ? ` (floor ${floor})` : ''}`)
     const scores: number[] = documents.map(() => 0)
     for (const r of results) if (r.index >= 0 && r.index < scores.length) scores[r.index] = r.relevance_score
     return scores
   } catch (e) {
-    console.warn('  [reranker] failed:', e)
+    log.warn('  [reranker] failed:', e)
     return null
   }
 }

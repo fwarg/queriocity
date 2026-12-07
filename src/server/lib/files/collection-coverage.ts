@@ -3,6 +3,7 @@ import type { ModelTarget } from '../llm.ts'
 import { collectResourceText } from './resource-context.ts'
 import { withoutConfidential } from './confidential.ts'
 import { extractOf, draftCard, type Extract } from './collection-extracts.ts'
+import { log } from '../log.ts'
 
 /** Whole-collection context: every document in the picked collections rather than the excerpts
  *  nearest the question, for tasks about the collection as a whole (compare these papers, review a
@@ -66,7 +67,7 @@ export async function coverCollection(scope: string[] | DocumentScope, opts: Cov
   const overhead = renderCoverage(docs, docs.map(() => ''), 'extract').block.length
   const fitted = fitTexts(extracts.map(e => e.text), opts.budgetChars - overhead)
   const irrelevant = extracts.filter(e => !e.relevant).length
-  console.log(`  [coverage] ${docs.length} documents read for the task, ${irrelevant} with nothing on it${fitted.trimmed ? ', trimmed to fit' : ''}`)
+  log.info(`  [coverage] ${docs.length} documents read for the task, ${irrelevant} with nothing on it${fitted.trimmed ? ', trimmed to fit' : ''}`)
   return { ...renderCoverage(docs, fitted.texts, 'extract'), mode: 'extract', trimmed: fitted.trimmed, irrelevant }
 }
 

@@ -11,9 +11,10 @@
 import { sqlite } from './db.ts'
 import { toStoredSource, type TurnSink } from './turn/index.ts'
 import type { ProgressStep } from './progress.ts'
-import type { SearchResult } from './search/index.ts'
+import type { ChatEvent } from '../../shared/chat-events.ts'
 import type { AnswerModel } from '../../shared/llm-catalogue.ts'
 import type { FeedbackReason, MessageFeedback } from '../../shared/feedback.ts'
+import { nowSeconds } from './epoch.ts'
 
 /** Unrated traces older than this are pruned; any feedback signal keeps one indefinitely. */
 export const TRACE_RETENTION_DAYS = 30
@@ -74,16 +75,16 @@ export class TraceRecorder {
 
   private elapsed = () => Date.now() - this.t0
 
-  private event(event: { type: string; [k: string]: unknown }) {
+  private event(event: ChatEvent) {
     if (!KEPT_EVENTS.has(event.type)) return
     const t = this.elapsed()
-    if (event.type === 'sources') this.entries.push({ t, type: 'sources', sources: (event.sources as SearchResult[]).map(toStoredSource) })
-    else if (event.type === 'file_sources') this.entries.push({ t, type: 'file_sources', count: (event.sources as unknown[]).length })
+    if (event.type === 'sources') this.entries.push({ t, type: 'sources', sources: event.sources.map(toStoredSource) })
+    else if (event.type === 'file_sources') this.entries.push({ t, type: 'file_sources', count: event.sources.length })
     else this.entries.push({ t, ...event })
   }
 }
 
-const now = () => Math.floor(Date.now() / 1000)
+const now = nowSeconds
 
 export function saveTrace(sessionId: string, messageId: string, trace: Uint8Array): void {
   sqlite.run('INSERT OR REPLACE INTO research_traces (message_id, session_id, trace, created_at) VALUES (?, ?, ?, ?)',

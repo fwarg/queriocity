@@ -8,6 +8,7 @@ import { getLlmAccess, userSpend, providerSpend, meteredUsage, addAnswerCost } f
 import { isLocalEndpoint } from './space-lock.ts'
 import { meterBudgetChars } from './trim-messages.ts'
 import type { AnswerModel, AnswerTokens, CloudModel, CloudProvider, ModelChoices, ModelFallbackReason, PickableModel } from '../../shared/llm-catalogue.ts'
+import { log } from './log.ts'
 
 
 const FALLBACK_MESSAGES: Record<ModelFallbackReason, string> = {
@@ -54,7 +55,7 @@ export async function resolveTurnModels({ userId, modelId, focusMode, locked, cl
   const models: TurnModels = { chat: { ...local.chat, onError, onTokens }, thinking: { ...local.thinking, onError, onTokens }, flash: { ...local.flash, onError, onTokens } }
   if (!modelId) return { models, observed, forceThinking: false }
   const refuse = (reason: ModelFallbackReason): ResolvedModels => {
-    console.log(`  [cloud] pick "${modelId}" refused for user ${userId}: ${reason}`)
+    log.info(`  [cloud] pick "${modelId}" refused for user ${userId}: ${reason}`)
     return { models, observed, forceThinking: false, fallback: { reason, message: FALLBACK_MESSAGES[reason] } }
   }
   if (focusMode === 'image') return refuse('mode')
@@ -90,7 +91,7 @@ export async function resolveTurnModels({ userId, modelId, focusMode, locked, cl
     : { ...target, onError, onTokens }
   const usesChat = entry.role !== 'thinking'
   const usesThinking = entry.role !== 'chat'
-  console.log(`  [cloud] turn on ${provider.id}/${entry.model} for user ${userId} (${provider.kind}, ${entry.role})`)
+  log.info(`  [cloud] turn on ${provider.id}/${entry.model} for user ${userId} (${provider.kind}, ${entry.role})`)
   return {
     models: {
       chat: usesChat ? cloud : models.chat,

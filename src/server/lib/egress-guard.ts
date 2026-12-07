@@ -16,6 +16,7 @@
  *  positive (a blocked legitimate search) is real. */
 
 import { queryTerms } from './query-terms.ts'
+import { log } from './log.ts'
 
 export type EgressAction = 'allow' | 'prompt' | 'block'
 export type EgressMode = 'enforce' | 'log' | 'off'
@@ -58,6 +59,12 @@ const BLOCK_SCORE = 6
 const MIN_TAINT_TOKEN = 4
 // Below this length a string has too few characters for an entropy estimate to mean anything.
 const MIN_ENTROPY_SAMPLE = 20
+
+// Returned when the egress guard refused an outbound request, or the user declined it. Phrased so
+// the model reports the refusal and moves on rather than retrying the same request in a loop.
+export const EGRESS_REFUSED_MSG = {
+  error: 'This request was not sent: it was refused as a possible attempt to send private content out of this system. Do NOT retry it or rephrase it. Continue with what you already have, and tell the user plainly that the request was blocked.',
+}
 
 export function createEgressContext(): EgressContext {
   return { seenUrls: new Set(), seenHosts: new Set(), taintTokens: new Set(), userTokens: new Set() }
@@ -275,9 +282,9 @@ export function applyEgressMode(v: EgressVerdict, kind: 'fetch' | 'search', targ
   if (v.action === 'allow') return v
   const summary = `${kind} score=${v.score} → ${v.action}: ${v.reasons.join('; ')} — ${target.slice(0, 200)}`
   if (mode === 'log') {
-    console.warn(`  [egress] would ${v.action} (log mode) ${summary}`)
+    log.warn(`  [egress] would ${v.action} (log mode) ${summary}`)
     return { ...v, action: 'allow' }
   }
-  console.warn(`  [egress] ${summary}`)
+  log.warn(`  [egress] ${summary}`)
   return v
 }

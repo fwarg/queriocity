@@ -1,10 +1,11 @@
 import { SignJWT, jwtVerify } from 'jose'
 import bcrypt from 'bcryptjs'
+import { config } from './config.ts'
 
 export const AUTH_COOKIE = 'auth-token'
 
-if (!process.env.JWT_SECRET) throw new Error('JWT_SECRET env var is required')
-const secret = new TextEncoder().encode(process.env.JWT_SECRET)
+if (!config.jwtSecret) throw new Error('JWT_SECRET env var is required')
+const secret = new TextEncoder().encode(config.jwtSecret)
 const ALG = 'HS256'
 
 export interface AuthUser {
@@ -59,7 +60,7 @@ export function validatePassword(password: string): string | null {
 // development, where the browser would otherwise discard the cookie entirely.
 export const COOKIE_OPTIONS = {
   httpOnly: true,
-  secure: process.env.COOKIE_SECURE !== 'false',
+  secure: config.cookieSecure,
   sameSite: 'Lax' as const,
   path: '/',
   maxAge: 7 * 24 * 60 * 60,

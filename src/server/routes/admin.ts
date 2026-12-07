@@ -27,6 +27,8 @@ import { telemetrySnapshot } from '../lib/search/telemetry.ts'
 import { monthlyUsage } from '../lib/search/usage.ts'
 import { DEFAULT_COLLECTION_FULL_TEXT_TOKENS, DEFAULT_COLLECTION_FULL_TEXT_TOKENS_CLOUD } from '../lib/turn/collection.ts'
 import { DEFAULT_EXPLORE_MAX_STEPS, MAX_EXPLORE_STEPS } from '../lib/turn/collection-agent.ts'
+import { log } from '../lib/log.ts'
+import { envString } from '../lib/config.ts'
 
 type ProbeResult = { ok: boolean; ms: number; info: string }
 
@@ -205,13 +207,13 @@ adminRouter.put('/search', zValidator('json', searchPolicySchema.refine(
   const policy = c.req.valid('json')
   // Logged because trust decides which providers see a locked space's queries.
   const trusted = Object.entries(policy.providers).filter(([, p]) => p.enabled && p.trustedForLocked).map(([id]) => id)
-  console.log(`  [admin] search policy saved by ${c.get('userId')} — fusion=${policy.fusion}, trusted for locked spaces: ${trusted.join(', ') || 'none'}`)
+  log.info(`  [admin] search policy saved by ${c.get('userId')} — fusion=${policy.fusion}, trusted for locked spaces: ${trusted.join(', ') || 'none'}`)
   await saveSearchPolicy(policy)
   return c.json({ ok: true })
 })
 
 adminRouter.delete('/search', async (c) => {
-  console.log(`  [admin] search policy reset to env defaults by ${c.get('userId')}`)
+  log.info(`  [admin] search policy reset to env defaults by ${c.get('userId')}`)
   await resetSearchPolicy()
   return c.json({ ok: true })
 })
@@ -251,7 +253,7 @@ adminRouter.post('/users/:id/reset-password', async (c) => {
   // Any session they still have open must not survive an admin-forced reset.
   await bumpTokenVersion(id)
 
-  console.log(`  [admin] password reset for user ${id} by ${c.get('userId')}`)
+  log.info(`  [admin] password reset for user ${id} by ${c.get('userId')}`)
   return c.json({ tempPassword })
 })
 
@@ -287,13 +289,13 @@ adminRouter.delete('/users/:id', async (c) => {
   await deleteUserImages(id)
 
   await db.delete(users).where(eq(users.id, id))
-  console.log(`  [admin] deleted user ${id} by ${c.get('userId')} — ${sessionIds.length} chat(s), ${fileIds.length} file(s), ${memoryIds.length} memor${memoryIds.length === 1 ? 'y' : 'ies'}`)
+  log.info(`  [admin] deleted user ${id} by ${c.get('userId')} — ${sessionIds.length} chat(s), ${fileIds.length} file(s), ${memoryIds.length} memor${memoryIds.length === 1 ? 'y' : 'ies'}`)
   return c.json({ ok: true })
 })
 
 adminRouter.post('/dream/run', async (c) => {
-  console.log(`  [dream] manual trigger by user ${c.get('userId')}`)
-  runDream().catch(e => console.error('[dream] failed:', e))
+  log.info(`  [dream] manual trigger by user ${c.get('userId')}`)
+  runDream().catch(e => log.error('[dream] failed:', e))
   return c.json({ ok: true })
 })
 
@@ -316,7 +318,7 @@ adminRouter.get('/models-test', async (c) => {
   }
 
   const thinking = modelTarget('thinking')
-  const rerankModel = process.env.RERANK_MODEL
+  const rerankModel = envString('RERANK_MODEL')
 
   await testChat('chat', modelTarget('chat').model, getChatModel)
   await testChat('small', modelTarget('small').model, getSmallModel)
@@ -353,7 +355,7 @@ adminRouter.put('/llm-catalogue', zValidator('json', catalogueSchema), async (c)
   const catalogue = c.req.valid('json')
   // Logged because the catalogue decides which outside services may receive users' prompts.
   const enabled = catalogue.providers.filter(p => p.enabled).map(p => `${p.id} (${p.baseURL})`)
-  console.log(`  [admin] LLM catalogue saved by ${c.get('userId')} — ${catalogue.models.length} model(s), enabled providers: ${enabled.join(', ') || 'none'}`)
+  log.info(`  [admin] LLM catalogue saved by ${c.get('userId')} — ${catalogue.models.length} model(s), enabled providers: ${enabled.join(', ') || 'none'}`)
   await saveCatalogue(catalogue)
   return c.json({ ok: true })
 })
@@ -366,7 +368,7 @@ adminRouter.post('/llm-catalogue/test', zValidator('json', z.object({ modelId: z
   const { modelId } = c.req.valid('json')
   const target = cloudTarget(await loadCatalogue(), modelId)
   if (!target) return c.json({ ok: false, ms: 0, info: 'Not in the saved catalogue, or its API key env var is not set' } satisfies ProbeResult)
-  console.log(`  [admin] testing cloud model ${modelId} (${target.model}) at ${target.baseURL}`)
+  log.info(`  [admin] testing cloud model ${modelId} (${target.model}) at ${target.baseURL}`)
   // Metered like any other call: the probe is paid for, and counts towards the provider's cap.
   const metered = { ...target, onUsage: meteredUsage(c.get('userId'), target.entry, target.source, { endpoint: target }) }
   return c.json(await probeChat(languageModel(metered), Math.min(target.entry.maxOutputTokens, CLOUD_PROBE_MAX_TOKENS)))
@@ -388,21 +390,21 @@ adminRouter.put('/users/:id/llm-access', zValidator('json', z.object({
   if (unknown.length) return c.json({ error: `Unknown provider: ${unknown.join(', ')}` }, 400)
   setLlmAccess(id, access)
   const grants = Object.entries(access.budgets).map(([p, b]) => `${p}=${b}`).join(', ') || 'none'
-  console.log(`  [admin] cloud access for user ${id} set by ${c.get('userId')} — ${access.cloudEnabled ? 'enabled' : 'disabled'}, budgets: ${grants}`)
+  log.info(`  [admin] cloud access for user ${id} set by ${c.get('userId')} — ${access.cloudEnabled ? 'enabled' : 'disabled'}, budgets: ${grants}`)
   return c.json({ ok: true })
 })
 
 adminRouter.post('/reindex-chats', async (c) => {
   const sessions = await db.select({ id: chatSessions.id }).from(chatSessions)
-  console.log(`[admin] reindex-chats triggered: ${sessions.length} sessions`)
+  log.info(`[admin] reindex-chats triggered: ${sessions.length} sessions`)
   ;(async () => {
     let done = 0, failed = 0
     for (const { id } of sessions) {
       try { await indexSession(id); done++ }
-      catch (e) { failed++; console.error(`[admin] reindex-chats failed for session ${id}:`, e) }
+      catch (e) { failed++; log.error(`[admin] reindex-chats failed for session ${id}:`, e) }
     }
-    console.log(`[admin] reindex-chats complete: ${done} ok, ${failed} failed`)
-  })().catch(e => console.error('[admin] reindex-chats error:', e))
+    log.info(`[admin] reindex-chats complete: ${done} ok, ${failed} failed`)
+  })().catch(e => log.error('[admin] reindex-chats error:', e))
   return c.json({ ok: true, sessions: sessions.length })
 })
 

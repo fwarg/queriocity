@@ -122,7 +122,7 @@ export function ResourceDetail({ id, onBack, onChanged, onOpen, onOpenChat, onTa
       {detail.originChat && (
         <Section title={t('note.fromChat')}>
           <button
-            onClick={() => onOpenChat(detail.originChat!.id, detail.originChat!.title, detail.originChat!.messageId ?? undefined)}
+            onClick={() => { const chat = detail.originChat; if (chat) onOpenChat(chat.id, chat.title, chat.messageId ?? undefined) }}
             className="flex items-center gap-1.5 px-2 py-1.5 rounded text-sm bg-gray-800 text-gray-300 border border-gray-700 hover:border-gray-500 hover:text-gray-100 self-start max-w-full"
           >
             <MessageSquare size={13} className="shrink-0 text-indigo-400" />

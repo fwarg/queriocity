@@ -1,4 +1,6 @@
 import type { Lang } from '@shared/i18n/index.ts'
+import { sseData } from './sse.ts'
+import type { ChatEvent } from '@shared/chat-events.ts'
 import type { UserSettings } from '@shared/user-settings.ts'
 import type { ContextReport } from '@shared/context.ts'
 import type { NoteStatus, NoteTrust } from '@shared/note-trust.ts'
@@ -27,19 +29,21 @@ export async function apiError(res: Response, fallback: string): Promise<ApiErro
 
 const BASE = '/api'
 
-/** Sends a request (a JSON body when `json` is given), throwing an ApiError when it fails. */
-async function send(path: string, fallback: string, init: { method?: string; json?: unknown } = {}): Promise<Response> {
-  const res = await fetch(path, init.json === undefined ? { method: init.method } : {
+type SendInit = { method?: string; json?: unknown; form?: FormData }
+
+/** Sends a request (a JSON body when `json` is given, multipart with `form`), throwing an ApiError when it fails. */
+async function send(path: string, fallback: string, init: SendInit = {}): Promise<Response> {
+  const res = await fetch(path, init.json !== undefined ? {
     method: init.method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(init.json),
-  })
+  } : { method: init.method, body: init.form })
   if (!res.ok) throw await apiError(res, fallback)
   return res
 }
 
 /** `send`, then the response body parsed as JSON. */
-async function requestJson<T>(path: string, fallback: string, init?: { method?: string; json?: unknown }): Promise<T> {
+async function requestJson<T>(path: string, fallback: string, init?: SendInit): Promise<T> {
   return (await send(path, fallback, init)).json() as Promise<T>
 }
 
@@ -176,9 +180,7 @@ export async function changePassword(currentPassword: string, newPassword: strin
 }
 
 export async function resetUserPassword(id: string): Promise<{ tempPassword: string }> {
-  const res = await fetch(`${BASE}/admin/users/${id}/reset-password`, { method: 'POST' })
-  if (!res.ok) throw new Error('Could not reset password')
-  return res.json()
+  return requestJson(`${BASE}/admin/users/${id}/reset-password`, 'Could not reset password', { method: 'POST' })
 }
 
 export interface Invite {
@@ -232,7 +234,7 @@ export async function* streamChat(
   recipe?: ActiveRecipe,
   documentIds?: string[],
   questionId?: string,
-): AsyncGenerator<{ type: string; [k: string]: unknown }> {
+): AsyncGenerator<ChatEvent> {
   const res = await fetch(`${BASE}/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -282,35 +284,18 @@ export async function* streamChat(
   let finished = false
 
   async function* readEvents(body: ReadableStream<Uint8Array>) {
-    const reader = body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-    try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() ?? ''
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue
-          let payload: { type: string; [k: string]: unknown }
-          try { payload = JSON.parse(line.slice(6)) } catch { continue }
-          // Before the cursor bump: pings are keepalives, never recorded in the resume buffer
-          // on either the live or the resumed connection, so counting them would make `seen`
-          // overshoot and the next resume would skip that many real events.
-          if (payload.type === 'ping') continue
-          seen++
-          // Kept for resume, and yielded on: the caller needs the id to stop, resume or answer an
-          // egress prompt on a chat whose id it did not choose. Swallowing it here meant the only
-          // place the client learned the id was the `done` event, i.e. after the run had ended.
-          if (payload.type === 'session') sid = payload.sessionId as string
-          if (payload.type === 'done') finished = true
-          yield payload
-        }
-      }
-    } finally {
-      reader.releaseLock()
+    for await (const payload of sseData<ChatEvent>(body)) {
+      // Before the cursor bump: pings are keepalives, never recorded in the resume buffer
+      // on either the live or the resumed connection, so counting them would make `seen`
+      // overshoot and the next resume would skip that many real events.
+      if (payload.type === 'ping') continue
+      seen++
+      // Kept for resume, and yielded on: the caller needs the id to stop, resume or answer an
+      // egress prompt on a chat whose id it did not choose. Swallowing it here meant the only
+      // place the client learned the id was the `done` event, i.e. after the run had ended.
+      if (payload.type === 'session') sid = payload.sessionId
+      if (payload.type === 'done') finished = true
+      yield payload
     }
   }
 
@@ -609,12 +594,7 @@ export async function fetchSearchPolicy(): Promise<{ policy: SearchPolicy; store
 }
 
 export async function saveSearchPolicy(policy: SearchPolicy): Promise<void> {
-  const res = await fetch(`${BASE}/admin/search`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(policy),
-  })
-  if (!res.ok) throw new Error('Search settings were rejected — check the values')
+  await send(`${BASE}/admin/search`, 'Search settings were rejected — check the values', { method: 'PUT', json: policy })
 }
 
 export async function resetSearchPolicy(): Promise<void> {
@@ -688,25 +668,7 @@ export async function* recreateAllSpaceMemories(
 ): AsyncGenerator<{ processing?: number; total?: number; done?: boolean; errors?: number }> {
   const res = await fetch(`${BASE}/spaces/${spaceId}/recreate-memories`, { method: 'POST', signal })
   if (!res.ok || !res.body) throw new Error('Recreate failed')
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split('\n')
-      buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          try { yield JSON.parse(line.slice(6)) } catch {}
-        }
-      }
-    }
-  } finally {
-    reader.releaseLock()
-  }
+  yield* sseData(res.body)
 }
 
 export async function fetchChatIndexStatus(spaceId: string): Promise<{ indexed: number; total: number }> {
@@ -719,21 +681,7 @@ export async function* rebuildChatIndex(
 ): AsyncGenerator<{ processing?: number; total?: number; done?: boolean; errors?: number }> {
   const res = await fetch(`${BASE}/spaces/${spaceId}/rebuild-chat-index`, { method: 'POST', signal })
   if (!res.ok || !res.body) throw new Error('Rebuild failed')
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split('\n')
-      buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        if (line.startsWith('data: ')) { try { yield JSON.parse(line.slice(6)) } catch {} }
-      }
-    }
-  } finally { reader.releaseLock() }
+  yield* sseData(res.body)
 }
 
 export async function fetchSpaceMemories(spaceId: string): Promise<{ memories: SpaceMemory[] }> {
@@ -763,19 +711,11 @@ export interface UserMemory {
 }
 
 export async function fetchUserMemories(): Promise<{ memories: UserMemory[] }> {
-  const res = await fetch(`${BASE}/users/memories`)
-  if (!res.ok) throw new Error('Failed to load user memories')
-  return res.json()
+  return requestJson(`${BASE}/users/memories`, 'Failed to load user memories')
 }
 
 export async function createUserMemory(content: string): Promise<UserMemory> {
-  const res = await fetch(`${BASE}/users/memories`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content }),
-  })
-  if (!res.ok) throw new Error('Failed to create user memory')
-  return res.json()
+  return requestJson(`${BASE}/users/memories`, 'Failed to create user memory', { method: 'POST', json: { content } })
 }
 
 export async function updateUserMemory(
@@ -797,48 +737,20 @@ export async function* suggestUserMemories(
   const qs = sessionLimit ? `?limit=${sessionLimit}` : ''
   const res = await fetch(`${BASE}/users/memories/suggest${qs}`, { method: 'POST', signal })
   if (!res.ok || !res.body) throw new Error('Suggestion scan failed')
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split('\n')
-      buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          try { yield JSON.parse(line.slice(6)) } catch {}
-        }
-      }
-    }
-  } finally {
-    reader.cancel().catch(() => {})
-  }
+  yield* sseData(res.body, { cancel: true })
 }
 
 /** The text of a file for one message. `truncated`: cut to the admin's attachment limit. */
 export async function extractFileForContext(file: File): Promise<{ filename: string; content: string; truncated?: boolean; totalChars?: number }> {
   const form = new FormData()
   form.append('file', file)
-  const res = await fetch(`${BASE}/files/extract`, { method: 'POST', body: form })
-  if (!res.ok) {
-    const { error } = await res.json().catch(() => ({ error: 'Extraction failed' }))
-    throw new Error(error ?? 'Extraction failed')
-  }
-  return res.json()
+  return requestJson(`${BASE}/files/extract`, 'Extraction failed', { method: 'POST', form })
 }
 
 export async function uploadFile(file: File): Promise<{ fileId: string; filename: string }> {
   const form = new FormData()
   form.append('file', file)
-  const res = await fetch(`${BASE}/files/upload`, { method: 'POST', body: form })
-  if (!res.ok) {
-    const { error } = await res.json().catch(() => ({ error: 'Upload failed' }))
-    throw new Error(error ?? 'Upload failed')
-  }
-  return res.json()
+  return requestJson(`${BASE}/files/upload`, 'Upload failed', { method: 'POST', form })
 }
 
 /** A library resource: an uploaded file, an ingested URL, or a note. `kind` tells them apart; a
@@ -924,8 +836,7 @@ export async function fetchFiles(): Promise<Resource[]> {
 
 /** Marks a resource confidential or not: a confidential one is read only by locked chats. */
 export async function setResourceConfidential(id: string, confidential: boolean): Promise<void> {
-  const res = await fetch(`${BASE}/files/${id}/confidential`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confidential }) })
-  if (!res.ok) throw await apiError(res, 'Could not change confidentiality')
+  await send(`${BASE}/files/${id}/confidential`, 'Could not change confidentiality', { method: 'PATCH', json: { confidential } })
 }
 
 export async function fetchResource(id: string): Promise<ResourceDetail> {
@@ -1159,29 +1070,11 @@ export async function fetchCustomTemplates(): Promise<CustomTemplate[]> {
 }
 
 export async function createCustomTemplate(t: CustomTemplateInput): Promise<CustomTemplate> {
-  const res = await fetch(`${BASE}/templates`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(t),
-  })
-  if (!res.ok) {
-    const { error } = await res.json().catch(() => ({ error: 'Create failed' }))
-    throw new Error(error ?? 'Create failed')
-  }
-  return res.json()
+  return requestJson(`${BASE}/templates`, 'Create failed', { method: 'POST', json: t })
 }
 
 export async function updateCustomTemplate(id: string, t: Partial<CustomTemplateInput>): Promise<CustomTemplate> {
-  const res = await fetch(`${BASE}/templates/${id}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(t),
-  })
-  if (!res.ok) {
-    const { error } = await res.json().catch(() => ({ error: 'Update failed' }))
-    throw new Error(error ?? 'Update failed')
-  }
-  return res.json()
+  return requestJson(`${BASE}/templates/${id}`, 'Update failed', { method: 'PATCH', json: t })
 }
 
 export async function deleteCustomTemplate(id: string): Promise<void> {
@@ -1219,16 +1112,7 @@ export async function fetchMonitors(): Promise<Monitor[]> {
 }
 
 export async function createMonitor(m: Omit<Monitor, 'id' | 'createdAt' | 'isGlobal'>): Promise<Monitor> {
-  const res = await fetch(`${BASE}/monitors`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(m),
-  })
-  if (!res.ok) {
-    const { error } = await res.json().catch(() => ({ error: 'Create failed' }))
-    throw new Error(error ?? 'Create failed')
-  }
-  return res.json()
+  return requestJson(`${BASE}/monitors`, 'Create failed', { method: 'POST', json: m })
 }
 
 export async function updateMonitor(id: string, m: Partial<Omit<Monitor, 'id' | 'createdAt' | 'isGlobal'>>): Promise<void> {
@@ -1260,16 +1144,7 @@ export async function fetchGlobalMonitors(): Promise<Monitor[]> {
 }
 
 export async function createGlobalMonitor(m: Omit<Monitor, 'id' | 'createdAt' | 'isGlobal' | 'subscribed'>): Promise<Monitor> {
-  const res = await fetch(`${BASE}/monitors/global`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(m),
-  })
-  if (!res.ok) {
-    const { error } = await res.json().catch(() => ({ error: 'Create failed' }))
-    throw new Error(error ?? 'Create failed')
-  }
-  return res.json()
+  return requestJson(`${BASE}/monitors/global`, 'Create failed', { method: 'POST', json: m })
 }
 
 export async function updateGlobalMonitor(id: string, m: Partial<Omit<Monitor, 'id' | 'createdAt' | 'isGlobal'>>): Promise<void> {

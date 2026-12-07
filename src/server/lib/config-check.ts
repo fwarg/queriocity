@@ -4,6 +4,7 @@ import { IMAGE_API } from './image-store.ts'
 import { LARGEST_CHUNK_CHARS } from './files/ingest.ts'
 import { remoteModelEndpoints } from './space-lock.ts'
 import { getNumberSetting } from './db.ts'
+import { log, parseLogLevel } from './log.ts'
 
 // The value printed in the README's env example — a live deployment using it has an
 // effectively public signing key.
@@ -13,7 +14,7 @@ const PLACEHOLDER_SECRETS = ['change-me-in-production-32chars!!', 'changeme', 's
  *  because of a setting that was already in place. Every finding here is silent otherwise —
  *  it surfaces as a bad answer or a failed request much later. */
 export function validateConfig(): void {
-  const warn = (msg: string) => console.warn(`  [config] ${msg}`)
+  const warn = (msg: string) => log.warn(`  [config] ${msg}`)
 
   const secret = process.env.JWT_SECRET ?? ''
   if (PLACEHOLDER_SECRETS.includes(secret)) {
@@ -33,6 +34,9 @@ export function validateConfig(): void {
   }
   if (process.env.ALLOWED_ORIGIN === '*') {
     warn('ALLOWED_ORIGIN=* is ignored (any website could call this API with the user\'s cookie), so CORS stays same-origin only. Set it to the one origin that needs access, or unset it.')
+  }
+  if (process.env.LOG_LEVEL && !parseLogLevel(process.env.LOG_LEVEL)) {
+    warn(`LOG_LEVEL="${process.env.LOG_LEVEL}" is not recognised; using info. Valid values: debug, info, warn, error.`)
   }
   if (process.env.COOKIE_SECURE === 'false') {
     warn('COOKIE_SECURE=false — the session cookie is sent over plain http. Intended for local development only.')
@@ -95,7 +99,7 @@ export async function checkAttachmentBudget(): Promise<void> {
     SMALL_MODEL_INPUT_CHARS,
   )
   if (attachmentChars <= Math.max(EMBED_MAX_INPUT_CHARS, extractChars)) return
-  console.warn(
+  log.warn(
     `  [config] attachment_chars is ${attachmentChars}, above what the pipeline behind it uses: ` +
     `retrieval embeds the first ${EMBED_MAX_INPUT_CHARS} chars of a message (EMBED_MAX_INPUT_CHARS) and ` +
     `memory extraction reads the last ${extractChars} (memory_extract_chars, capped by ` +
@@ -110,11 +114,11 @@ export async function checkEmbeddingDimensions(): Promise<void> {
   try {
     const { embedding } = await embed({ model: getEmbeddingModel(), value: 'dimension check' })
     if (embedding.length !== configured) {
-      console.warn(`  [config] EMBED_DIMENSIONS is ${configured} but ${process.env.EMBED_MODEL ?? 'the embedding model'} returns ${embedding.length}. Set EMBED_DIMENSIONS=${embedding.length}; existing vectors are then rebuilt from stored chunk text at the next start, and no resource is lost.`)
+      log.warn(`  [config] EMBED_DIMENSIONS is ${configured} but ${process.env.EMBED_MODEL ?? 'the embedding model'} returns ${embedding.length}. Set EMBED_DIMENSIONS=${embedding.length}; existing vectors are then rebuilt from stored chunk text at the next start, and no resource is lost.`)
     } else {
-      console.log(`  [preflight] embeddings OK (${embedding.length} dims)`)
+      log.info(`  [preflight] embeddings OK (${embedding.length} dims)`)
     }
   } catch {
-    console.warn('  [preflight] embedding model unreachable — could not verify EMBED_DIMENSIONS')
+    log.warn('  [preflight] embedding model unreachable — could not verify EMBED_DIMENSIONS')
   }
 }

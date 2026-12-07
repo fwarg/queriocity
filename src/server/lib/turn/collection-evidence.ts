@@ -3,6 +3,7 @@ import { rerankEnabled, rerankScores } from '../reranker.ts'
 import { exploreMinRelevance } from '../rag-settings.ts'
 import { searchFile, type ChunkResult } from '../files/uploads-search.ts'
 import { partOfChunk } from '../files/collection-parts.ts'
+import { log } from '../log.ts'
 
 /** What an Explore turn gathers, and what of it reaches the answer: the server's first look at every
  *  document, the passages searches show, the parts read, and the notes — each held to a relevance
@@ -74,11 +75,12 @@ export function searchSpread(docs: Doc[], embedding: number[], includeConfidenti
 /** The hits that clear the floor against `query`, and each document's best score; all hits, and no
  *  scores, when there is no floor or the reranker fails. */
 export async function relevantHits(query: string, hits: Hit[], floor: number | undefined): Promise<{ kept: Hit[]; best: Map<Doc, number> }> {
-  const scores = floor === undefined || !hits.length ? null : await rerankScores(query, hits.map(h => h.row.content))
+  if (floor === undefined || !hits.length) return { kept: hits, best: new Map() }
+  const scores = await rerankScores(query, hits.map(h => h.row.content))
   if (!scores) return { kept: hits, best: new Map() }
   const best = new Map<Doc, number>()
   hits.forEach((h, i) => best.set(h.doc, Math.max(best.get(h.doc) ?? 0, scores[i])))
-  return { kept: hits.filter((_, i) => scores[i] >= floor!), best }
+  return { kept: hits.filter((_, i) => scores[i] >= floor), best }
 }
 
 /** Each document's passages nearest the message, found by the server before the model's first step,
@@ -100,21 +102,24 @@ export async function firstLook(task: string, docs: Doc[], gathered: Gathered, {
     const lines = kept.map(h => seeHit(h, gathered))
     // Only when scored: without a reranker, a document missing here was cut by the cap, not judged.
     const nothing = best.size ? docs.filter(d => !kept.some(h => h.doc === d))
-      .map(d => `[${d.label}] nothing close to the message${best.has(d) ? ` (best match scored ${best.get(d)!.toFixed(2)})` : ''}`) : []
+      .map(d => `[${d.label}] nothing close to the message${scoreNote(best.get(d), s => ` (best match scored ${s})`)}`) : []
     return `\n\n## A first look: each document's passages nearest the message\n${[...lines, ...nothing].join('\n\n')}`
   } catch (e) {
-    console.error('  [explore] first look failed:', e)
+    log.error('  [explore] first look failed:', e)
     return ''
   }
 }
 
+/** A score in a phrase, to two decimals; empty when there is none. */
+const scoreNote = (score: number | undefined, phrase: (s: string) => string) => score === undefined ? '' : phrase(score.toFixed(2))
+
 /** "first look: C1 0.15 kept, C2 0.24 kept, C3 0.01 nothing close" — which document each score was. */
 function logFirstLook(docs: Doc[], kept: Hit[], best: Map<Doc, number>) {
   const each = docs.map(d => {
-    const score = best.has(d) ? ` ${best.get(d)!.toFixed(2)}` : ''
+    const score = scoreNote(best.get(d), s => ` ${s}`)
     return `${d.label}${score} ${kept.some(h => h.doc === d) ? 'kept' : best.size ? 'nothing close' : 'not shown'}`
   })
-  console.log(`  [explore] first look: ${each.join(', ')}`)
+  log.debug(`  [explore] first look: ${each.join(', ')}`)
 }
 
 /** A search hit as the model sees it. */
@@ -154,7 +159,7 @@ export async function readsBlock(gathered: Gathered, budget: number): Promise<{ 
   const reads = [...gathered.reads.values()]
   if (!reads.length) return { block: '', included: [] }
   const rank = await partRanks(reads, gathered)
-  const ranked = reads.filter(r => rank.has(r)).sort((a, b) => rank.get(b)! - rank.get(a)!)
+  const ranked = reads.flatMap(r => { const k = rank.get(r); return k === undefined ? [] : [{ r, k }] }).sort((a, b) => b.k - a.k).map(x => x.r)
   let left = budget
   const included: Read[] = []
   for (const r of ranked) {
@@ -173,7 +178,8 @@ export async function readsBlock(gathered: Gathered, budget: number): Promise<{ 
 export function evidenceBlock(gathered: Gathered, included: Read[]): string {
   const parts = new Map<string, Set<number>>()
   const add = (label: string, part?: number) => {
-    const set = parts.get(label) ?? parts.set(label, new Set()).get(label)!
+    let set = parts.get(label)
+    if (!set) { set = new Set(); parts.set(label, set) }
     if (part) set.add(part)
   }
   for (const n of gathered.notes) add(n.doc.trim().toUpperCase(), n.part)
@@ -189,17 +195,18 @@ export function evidenceBlock(gathered: Gathered, included: Read[]): string {
  *  message or any of the model's searches, parts under the floor absent; without a reranker, its
  *  nearest excerpt's closeness, none absent. */
 async function partRanks(reads: Read[], gathered: Gathered): Promise<Map<Read, number>> {
-  if (gathered.floor !== undefined && gathered.task) {
+  const { floor, task } = gathered
+  if (floor !== undefined && task) {
     const windows = reads.flatMap((r, i) => Array.from({ length: Math.ceil(r.text.length / SCORE_WINDOW_CHARS) }, (_, w) => ({ i, text: r.text.slice(w * SCORE_WINDOW_CHARS, (w + 1) * SCORE_WINDOW_CHARS) })))
-    const scores = await bestScores(scoringQueries(gathered), windows.map(w => w.text))
+    const scores = await bestScores(scoringQueries(task, gathered.queries), windows.map(w => w.text))
     if (scores) {
       const best = new Map<Read, number>()
       windows.forEach((w, k) => best.set(reads[w.i], Math.max(best.get(reads[w.i]) ?? 0, scores[k])))
-      const kept = new Map([...best].filter(([, s]) => s >= gathered.floor!))
+      const kept = new Map([...best].filter(([, s]) => s >= floor))
       // None clearing it means the message scores poorly ("can you check again…"), not that every part
       // the model chose to read is unrelated: keep them all, ranked.
       if (kept.size) return kept
-      console.log('  [explore] no part read cleared the floor; passing all on, ranked')
+      log.debug('  [explore] no part read cleared the floor; passing all on, ranked')
       return best
     }
   }
@@ -207,15 +214,16 @@ async function partRanks(reads: Read[], gathered: Gathered): Promise<Map<Read, n
 }
 
 /** The message and the model's latest distinct searches. */
-function scoringQueries(gathered: Gathered): string[] {
-  return [...new Set([gathered.task!, ...gathered.queries.slice().reverse()])].slice(0, 1 + SCORE_QUERIES)
+function scoringQueries(task: string, queries: string[]): string[] {
+  return [...new Set([task, ...queries.slice().reverse()])].slice(0, 1 + SCORE_QUERIES)
 }
 
 /** Each text's best reranker score across `queries`; null when the reranker fails for any. */
 async function bestScores(queries: string[], texts: string[]): Promise<number[] | null> {
   const all = await Promise.all(queries.map(q => rerankScores(q, texts)))
-  if (all.some(s => !s)) return null
-  return texts.map((_, k) => Math.max(...all.map(s => s![k])))
+  const scored = all.filter((s): s is number[] => !!s)
+  if (scored.length < all.length) return null
+  return texts.map((_, k) => Math.max(...scored.map(s => s[k])))
 }
 
 /** Each part's closeness to the question by its nearest excerpt (negated distance, higher closer);

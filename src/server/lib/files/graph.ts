@@ -108,14 +108,15 @@ export interface GlobalGraph {
 export function globalGraph(userId: string, opts: { tag?: string; spaceId?: string; includeChats?: boolean } = {}): GlobalGraph {
   const tags = tagsByResource(userId)
   const inSpace = opts.spaceId ? spaceMembers(userId, opts.spaceId) : null
+  const { tag } = opts
   const passes = (id: string) => id.startsWith('chat:')
     ? !!opts.includeChats
-    : (!opts.tag || (tags.get(id) ?? []).some(t => isUnder(t, opts.tag!))) && (!inSpace || inSpace.has(id))
+    : (!tag || (tags.get(id) ?? []).some(t => isUnder(t, tag))) && (!inSpace || inSpace.has(id))
   const edges = userEdges(userId).filter(e => passes(e.source) && passes(e.target))
 
   const degree = new Map<string, number>()
   for (const e of edges) for (const id of [e.source, e.target]) degree.set(id, (degree.get(id) ?? 0) + 1)
-  const ranked = [...degree.keys()].sort((a, b) => degree.get(b)! - degree.get(a)! || a.localeCompare(b))
+  const ranked = [...degree.entries()].sort(([a, da], [b, db]) => db - da || a.localeCompare(b)).map(([id]) => id)
   const keptIds = ranked.slice(0, MAX_GLOBAL_NODES)
   const info = describe(keptIds)
   const nodes = keptIds.flatMap(id => {

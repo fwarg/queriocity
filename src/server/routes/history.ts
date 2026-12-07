@@ -14,6 +14,7 @@ import { parseLockedBy } from '../lib/files/confidential.ts'
 import { discardRun } from '../lib/stream-buffer.ts'
 import { feedbackFor, setFeedback, deleteFeedback } from '../lib/feedback.ts'
 import { FEEDBACK_REASONS, FEEDBACK_COMMENT_MAX } from '../../shared/feedback.ts'
+import { log } from '../lib/log.ts'
 
 export const historyRouter = new Hono<AppEnv>()
 
@@ -170,7 +171,7 @@ historyRouter.delete('/:id/messages', zValidator('json', z.object({ ids: z.array
   // The stored report indexes into the old message list; the next turn writes a fresh one.
   await db.update(chatSessions).set({ contextReport: null }).where(eq(chatSessions.id, id))
   for (const m of deleted) deindexContent(id, m.content)
-  deleteSessionImages(deleted.map(m => m.content)).catch(e => console.error('[image] cleanup failed:', e))
+  deleteSessionImages(deleted.map(m => m.content)).catch(e => log.error('[image] cleanup failed:', e))
   return c.json({ ok: true })
 })
 
@@ -226,9 +227,9 @@ historyRouter.patch('/:id', zValidator('json', z.object({
       const { userContent, assistantContent, sources } = retroExtractionInputs(msgs)
       if (userContent) {
         extractMemoriesPostHoc(body.spaceId, id, userContent, assistantContent, sources)
-          .catch(e => console.error('[memory] retroactive extraction failed:', e))
+          .catch(e => log.error('[memory] retroactive extraction failed:', e))
       }
-      indexSession(id).catch(e => console.error('[chat-index] retroactive index failed:', e))
+      indexSession(id).catch(e => log.error('[chat-index] retroactive index failed:', e))
     }
   }
 
@@ -251,9 +252,9 @@ historyRouter.post('/:id/recreate-memories', async (c) => {
   const { userContent, assistantContent, sources } = retroExtractionInputs(msgs)
   if (userContent) {
     extractMemoriesPostHoc(session.spaceId, id, userContent, assistantContent, sources)
-      .catch(e => console.error('[memory] recreate extraction failed:', e))
+      .catch(e => log.error('[memory] recreate extraction failed:', e))
   }
-  indexSession(id).catch(e => console.error('[chat-index] reindex failed:', e))
+  indexSession(id).catch(e => log.error('[chat-index] reindex failed:', e))
 
   return c.json({ ok: true })
 })
@@ -273,7 +274,7 @@ historyRouter.delete('/:id', async (c) => {
   deindexSession(id)
   await db.delete(spaceMemories).where(and(eq(spaceMemories.sessionId, id), ne(spaceMemories.source, 'manual')))
   await db.delete(chatSessions).where(eq(chatSessions.id, id))
-  deleteSessionImages(msgs.map(m => m.content)).catch(e => console.error('[image] cleanup failed:', e))
+  deleteSessionImages(msgs.map(m => m.content)).catch(e => log.error('[image] cleanup failed:', e))
 
   return c.json({ ok: true })
 })

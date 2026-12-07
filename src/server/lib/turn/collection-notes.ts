@@ -7,6 +7,7 @@ import { asDocumentReferences } from '../../../shared/citations.ts'
 import type { Doc } from './collection-evidence.ts'
 import { webBlock, type WebSearching } from './collection-web.ts'
 import { userQueryOf, type TurnContext, type TurnSink } from './context.ts'
+import { log } from '../log.ts'
 
 /** Explore's opt-in note writing: a `save_note` tool that keeps findings as notes in the user's
  *  library, marked as the model's drafts (lib/files/agent-notes.ts). Allowed in a locked turn — the
@@ -79,10 +80,10 @@ export async function saveFindings(ctx: TurnContext, sink: TurnSink, model: Mode
       stopWhen: stepCountIs(SAVE_STEPS),
       abortSignal: ctx.abortSignal,
     })
-    console.log(`  [explore] saving pass: ${saved.length - before} saved`)
+    log.debug(`  [explore] saving pass: ${saved.length - before} saved`)
   } catch (e) {
     if (ctx.abortSignal.aborted) throw e
-    console.error('  [explore] saving pass failed:', e)
+    log.error('  [explore] saving pass failed:', e)
   }
 }
 

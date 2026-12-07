@@ -4,11 +4,12 @@ import type { LogStep } from '../components/ProgressLog.tsx'
 import type { TFunction } from '../lib/i18n.tsx'
 import type { TranslationKey } from '@shared/i18n/index.ts'
 import type { ContextReport } from '@shared/context.ts'
-import type { AnswerModel, ModelFallbackReason } from '@shared/llm-catalogue.ts'
+import type { AnswerModel } from '@shared/llm-catalogue.ts'
+import type { ChatEvent, DoneEvent } from '@shared/chat-events.ts'
 import { answerFooterNote } from '../lib/answer-model.ts'
 
 export type FocusMode = 'flash' | 'balanced' | 'thorough' | 'image'
-export type ChatChunk = { type: string; [k: string]: unknown }
+export type ChatChunk = ChatEvent
 
 export interface EgressApproval {
   id: string
@@ -153,13 +154,13 @@ export class ChatRun {
     const { view } = this
     const { t } = view
     switch (chunk.type) {
-      case 'text': this.appendText(chunk.delta as string); return true
+      case 'text': this.appendText(chunk.delta); return true
       case 'thinking':
-        this.thinking += chunk.delta as string
+        this.thinking += chunk.delta
         view.setStreamingThinking(this.thinking)
         return true
       case 'image':
-        this.images.push({ url: chunk.url as string, alt: chunk.alt as string })
+        this.images.push({ url: chunk.url, alt: chunk.alt })
         this.setStatus('')
         return true
       case 'status':
@@ -167,7 +168,7 @@ export class ChatRun {
         // always been (errors, and flash, which has a single phase and so no log to build).
         // A `statusKey` is the server naming a state instead of writing prose: the line is the
         // reader's own language, and `text` is only what an older client would show.
-        if (chunk.step) this.pushStep({ ...(chunk.step as Omit<LogStep, 'startedAt' | 'text'>), text: chunk.text as string })
+        if (chunk.step) this.pushStep({ ...chunk.step, text: chunk.text })
         else this.setStatus(resolveText(chunk, t))
         return true
       case 'answer_failed':
@@ -175,21 +176,21 @@ export class ChatRun {
         // standing line under the question, where a retry sits beside it.
         this.failureNote = resolveText(chunk, t)
         return true
-      case 'sources': this.sources.push(...(chunk.sources as Source[])); return true
-      case 'file_sources': this.fileSources.push(...(chunk.sources as FileSource[])); return true
-      case 'saved_notes': this.savedNotes = chunk.notes as Array<{ id: string; title: string }>; return true
-      case 'search_warning': this.blockedEngines.push(...(chunk.engines as Array<{ engine: string; reason: string }>)); return true
+      case 'sources': this.sources.push(...chunk.sources); return true
+      case 'file_sources': this.fileSources.push(...chunk.sources); return true
+      case 'saved_notes': this.savedNotes = chunk.notes; return true
+      case 'search_warning': this.blockedEngines.push(...chunk.engines); return true
       case 'model':
-        this.setModel({ id: chunk.id as string, label: chunk.label as string, kind: chunk.kind as AnswerModel['kind'], provider: chunk.provider as string })
+        this.setModel({ id: chunk.id, label: chunk.label, kind: chunk.kind, provider: chunk.provider })
         return true
-      case 'model_notice': this.modelNote = t(`modelNotice.${chunk.reason as ModelFallbackReason}`); return true
-      case 'coverage': this.coverage = { documents: chunk.documents as number, mode: chunk.mode as Coverage['mode'], trimmed: !!chunk.trimmed, irrelevant: (chunk.irrelevant as number | undefined) ?? 0 }; return true
+      case 'model_notice': this.modelNote = t(`modelNotice.${chunk.reason}`); return true
+      case 'coverage': this.coverage = { documents: chunk.documents, mode: chunk.mode, trimmed: chunk.trimmed, irrelevant: chunk.irrelevant ?? 0 }; return true
       case 'collection_mode':
-        this.collectionNote = t('answer.autoChose', { mode: t(`collection.mode.${chunk.mode as 'excerpts' | 'whole' | 'explore'}`), reason: chunk.reason as string })
+        this.collectionNote = t('answer.autoChose', { mode: t(`collection.mode.${chunk.mode}`), reason: chunk.reason })
         return true
-      case 'exploration': this.exploration = { steps: chunk.steps as number, notes: chunk.notes as number, endedEarly: !!chunk.endedEarly }; return true
-      case 'confidential_excluded': this.lockNote = t('answer.confidentialExcluded', { count: chunk.count as number }); return true
-      case 'model_error': this.errorNote = t('answer.modelError', { provider: chunk.provider as string, message: chunk.message as string }); return true
+      case 'exploration': this.exploration = { steps: chunk.steps, notes: chunk.notes, endedEarly: chunk.endedEarly }; return true
+      case 'confidential_excluded': this.lockNote = t('answer.confidentialExcluded', { count: chunk.count }); return true
+      case 'model_error': this.errorNote = t('answer.modelError', { provider: chunk.provider, message: chunk.message }); return true
       default: return false
     }
   }
@@ -201,24 +202,24 @@ export class ChatRun {
       case 'session':
         // The server's first event. Stop, resume and egress approvals all address the run by
         // session id, so a new chat has none to give them until this arrives.
-        view.setSession(chunk.sessionId as string)
+        view.setSession(chunk.sessionId)
         break
       // The run keeps its own copy of whatever it is waiting on: the prompt for a chat the user left
       // cannot be answered there, and the guard refuses it — but the question is still parked on the
       // server, so reopening that chat has to ask again rather than show nothing.
       case 'approval':
         this.approval = {
-          id: chunk.id as string,
-          kind: chunk.kind as 'fetch' | 'search',
-          target: chunk.target as string,
-          reasons: chunk.reasons as string[],
-          expiresAt: Date.now() + (chunk.timeoutMs as number),
+          id: chunk.id,
+          kind: chunk.kind,
+          target: chunk.target,
+          reasons: chunk.reasons,
+          expiresAt: Date.now() + chunk.timeoutMs,
         }
         view.setApproval(this.approval)
         break
       case 'approval_time': {
         // Resume correcting a replayed countdown against the server's real deadline.
-        const expiresAt = Date.now() + (chunk.timeoutMs as number)
+        const expiresAt = Date.now() + chunk.timeoutMs
         const pending = this.approval
         if (pending && pending.id === chunk.id) this.approval = { ...pending, expiresAt }
         view.setApproval(a => (a && a.id === chunk.id ? { ...a, expiresAt } : a))
@@ -229,7 +230,7 @@ export class ChatRun {
         view.setApproval(a => (a && a.id === chunk.id ? null : a))
         break
       case 'context':
-        this.context = chunk as unknown as ContextReport
+        this.context = contextOf(chunk)
         view.setContext(this.context)
         break
       case 'done': this.finish(chunk); break
@@ -279,34 +280,38 @@ export class ChatRun {
     this.modelNote = answerFooterNote(model, this.view.t)
   }
 
-  private finish(chunk: ChatChunk) {
+  private finish(chunk: DoneEvent) {
     const { view } = this
     // Sent again at the end with the hosting provider the calls reported, which the start could not know.
-    if (chunk.model) this.setModel(chunk.model as AnswerModel)
+    if (chunk.model) this.setModel(chunk.model)
     if (chunk.elapsedMs) {
       view.setAnswerTime(answerFooter(view.t, {
-        elapsedMs: chunk.elapsedMs as number, focusMode: this.focusMode, images: this.images.length,
+        elapsedMs: chunk.elapsedMs, focusMode: this.focusMode, images: this.images.length,
         sources: this.sources.length, blockedEngines: this.blockedEngines.map(e => e.engine), coverage: this.coverage, exploration: this.exploration,
         modelNote: [this.collectionNote, this.modelNote, this.errorNote, this.lockNote].filter(Boolean).join(' '),
       }))
     }
-    view.setSession(chunk.sessionId as string)
-    this.storedIds = { user: chunk.userMessageId as string | undefined, assistant: chunk.assistantMessageId as string | undefined }
+    view.setSession(chunk.sessionId)
+    this.storedIds = { user: chunk.userMessageId, assistant: chunk.assistantMessageId }
     this.titlePending = chunk.titlePending === true
-    const lockedBy = chunk.chatLocked === true ? (chunk.lockedBy as string[] ?? []) : undefined
+    const lockedBy = chunk.chatLocked === true ? (chunk.lockedBy ?? []) : undefined
     // Whether the turn left a chat behind at all: with no answer there is nothing stored, and no row
     // for a new chat either (finishTurn in routes/chat.ts), so a list entry would point at nothing.
     const stored = chunk.assistantMessageId != null
-    this.session = { sessionId: chunk.sessionId as string, title: (chunk.title as string | undefined) ?? this.question.slice(0, 60), lockedBy, stored }
+    this.session = { sessionId: chunk.sessionId, title: chunk.title ?? this.question.slice(0, 60), lockedBy, stored }
     if (stored || lockedBy) view.onSessionCreated(this.session.sessionId, this.session.title, lockedBy)
   }
 }
 
 /** What a server event means for the screen: the translation of the key it names, or the prose it
  *  brought for a client too old to know the key. */
-function resolveText(chunk: ChatChunk, t: TFunction): string {
-  const key = chunk.statusKey as TranslationKey | undefined
-  return key ? t(key) : (chunk.text as string ?? '')
+function resolveText(chunk: { text: string; statusKey?: TranslationKey }, t: TFunction): string {
+  return chunk.statusKey ? t(chunk.statusKey) : chunk.text
+}
+
+/** The context report an event carries, without its `type`. */
+function contextOf({ type: _type, ...report }: Extract<ChatEvent, { type: 'context' }>): ContextReport {
+  return report
 }
 
 /** How a whole-collection answer read the collection: its documents in full, or each read for the task. */

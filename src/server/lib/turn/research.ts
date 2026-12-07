@@ -1,4 +1,5 @@
 import { runResearcher, maxStepsFor } from '../researcher.ts'
+import type { WireSource } from '../../../shared/chat-events.ts'
 import { runWriter } from '../writer.ts'
 import { drainResearcherStream } from '../researcher-stream.ts'
 import { RESEARCHER_NOTES_CAP, runSynthesisFallback } from '../answer.ts'
@@ -10,12 +11,13 @@ import { interleaveBatches } from '../search/fusion.ts'
 import { prepareResearch, type ResearchInputs } from './prepare.ts'
 import { AnswerStream } from './stream-answer.ts'
 import { userQueryOf, additionalInstructions, withKeepalive, type TurnContext, type TurnResult, type TurnSink } from './context.ts'
+import { log } from '../log.ts'
 
 // Snippet kept per stored source so citation hover previews still work after a reload —
 // short enough that it costs little in the sources JSON column.
 const STORED_SNIPPET_CHARS = 300
 
-export const toStoredSource = (r: SearchResult) => ({
+export const toStoredSource = (r: WireSource): WireSource => ({
   title: r.title,
   url: r.url,
   content: r.content ? r.content.slice(0, STORED_SNIPPET_CHARS) : undefined,
@@ -38,9 +40,9 @@ export async function runResearchTurn(ctx: TurnContext, sink: TurnSink): Promise
   // an `answer_failed` event and stores nothing of the turn, so the question stays on screen with a
   // retry beside it; writing the failure into the answer body instead would store it as an answer.
   const emptyAnswer = !answer.trim()
-  if (emptyAnswer && !ctx.abortSignal.aborted) console.error(`  [${ctx.focusMode}] empty answer after fallback`)
-  if (answer.length < 50) console.log(`  [debug] short content: ${JSON.stringify(answer)}`)
-  console.log(`  [${ctx.focusMode}] done in ${Date.now() - t0}ms, ${answer.length} chars`)
+  if (emptyAnswer && !ctx.abortSignal.aborted) log.error(`  [${ctx.focusMode}] empty answer after fallback`)
+  if (answer.length < 50) log.debug(`  [debug] short content: ${JSON.stringify(answer)}`)
+  log.info(`  [${ctx.focusMode}] done in ${Date.now() - t0}ms, ${answer.length} chars`)
   // Never cache an empty answer: it would be replayed for every repeat of this question.
   return { content: answer, sources, fileSources: inputs.fileSources, cacheable: !emptyAnswer }
 }
@@ -80,7 +82,7 @@ class ResearchProgress {
   async preSearch() {
     const { processedUrls, initialQueries, initialResults, showThinking } = this.inputs
     if (processedUrls.length) {
-      const reduced = processedUrls.filter(f => f.outcome).map(f => describeOutcome(f.outcome!))
+      const reduced = processedUrls.flatMap(f => f.outcome ? [describeOutcome(f.outcome)] : [])
       await this.sink.step({
         kind: 'read',
         hosts: processedUrls.map(f => new URL(f.url).hostname),
@@ -148,7 +150,7 @@ async function runThorough(ctx: TurnContext, sink: TurnSink, inputs: ResearchInp
   await sink.step({ kind: 'write' })
   const writerResult = runWriter(ctx.models.chat, finalSources, ctx.msgs, researcherNotes.slice(0, RESEARCHER_NOTES_CAP), ctx.abortSignal, { customPrompt: additionalInstructions(ctx), memoryBlock: inputs.memoryBlock })
   const content = await new AnswerStream(sink, { showThinking: inputs.showThinking }).consume(writerResult.stream, { reasoning: true })
-  if (!content) console.error('  [writer] produced 0 chars — model may be in a bad state')
+  if (!content) log.error('  [writer] produced 0 chars — model may be in a bad state')
   return { content, sources: finalSources.map(toStoredSource) }
 }
 
@@ -167,7 +169,7 @@ async function writerSources(query: string, batches: SearchResult[][], fetchedUr
 /** Balanced: the researcher's own text is the answer, streamed as it is written. */
 async function runBalanced(ctx: TurnContext, sink: TurnSink, inputs: ResearchInputs, progress: ResearchProgress) {
   await progress.preSearch()
-  const stored: unknown[] = []
+  const stored: WireSource[] = []
   const { initialResults } = inputs
   if (initialResults?.length) {
     stored.push(...initialResults.map(toStoredSource))
@@ -202,7 +204,7 @@ async function runBalanced(ctx: TurnContext, sink: TurnSink, inputs: ResearchInp
   // finishReason=stop with nothing left after extraction — the withheld-tools final step wrote
   // its call out as <tool_call> prose, which ThinkExtractor drops. See think-extractor.ts.
   if (finishReason !== 'tool-calls' && answer.content.trim()) return { content: answer.content, sources: stored }
-  console.warn(`  [${ctx.focusMode}] no answer (finish=${finishReason}, ${answer.content.length} chars) — running no-tool synthesis fallback`)
+  log.warn(`  [${ctx.focusMode}] no answer (finish=${finishReason}, ${answer.content.length} chars) — running no-tool synthesis fallback`)
   await sink.step({ kind: 'write', detail: 'Synthesising answer…', detailKey: 'log.synthesise' })
   const fallback = runSynthesisFallback({
     model: ctx.models.chat,
