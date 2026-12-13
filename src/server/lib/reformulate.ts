@@ -1,11 +1,13 @@
 import { generateText } from 'ai'
 import { getSmallModel, modelTarget, targetLabel } from './llm.ts'
 import { queryTerms, querySimilarity, hasMangledToken, QUERY_DUPLICATE_THRESHOLD } from './query-terms.ts'
+import { log } from './log.ts'
+import { config } from './config.ts'
 
 // Reformulation sits on the critical path of every balanced/thorough query, before a single byte
 // reaches the client, so it must never be the thing that hangs a request. The caller degrades to
 // no pre-search on failure, which is far better than an unbounded wait.
-const REFORMULATE_TIMEOUT_MS = parseInt(process.env.REFORMULATE_TIMEOUT_MS ?? '8000', 10)
+const REFORMULATE_TIMEOUT_MS = config.reformulateTimeoutMs
 
 // Built per call, not at module load. A server that has been up since December otherwise keeps
 // telling the model today's date is in December and to append last year to every "latest" query —
@@ -73,8 +75,8 @@ export async function reformulateLLM(
   const prevMessages = messages.slice(0, -1).filter(m => m.role === 'user' || m.role === 'assistant')
   const lastAssistant = [...prevMessages].reverse().find(m => m.role === 'assistant')
   const lastPriorUser = [...prevMessages].reverse().find(m => m.role === 'user')
-  const userCtxLen = parseInt(process.env.REFORMULATE_USER_CTX ?? '300', 10)
-  const assistantCtxLen = parseInt(process.env.REFORMULATE_ASSISTANT_CTX ?? '800', 10)
+  const userCtxLen = config.reformulateUserCtx
+  const assistantCtxLen = config.reformulateAssistantCtx
   const historyParts = [
     lastPriorUser ? `user: ${lastPriorUser.content.slice(0, userCtxLen)}` : '',
     lastAssistant ? `assistant: ${lastAssistant.content.slice(0, assistantCtxLen)}` : '',
@@ -86,7 +88,7 @@ export async function reformulateLLM(
 
   const userPrompt = `Rewrite into ${count} complementary search queries covering different angles, one per line: "${contextPart}"`
 
-  console.log(`  [reformulate] ${targetLabel(modelTarget('small'))} mode=${mode} count=${count}`)
+  log.debug(`  [reformulate] ${targetLabel(modelTarget('small'))} mode=${mode} count=${count}`)
   const start = performance.now()
 
   const timeout = AbortSignal.timeout(REFORMULATE_TIMEOUT_MS)
@@ -98,7 +100,7 @@ export async function reformulateLLM(
     abortSignal: abortSignal ? AbortSignal.any([abortSignal, timeout]) : timeout,
   })
 
-  console.log(`  [reformulate] done — ${(performance.now() - start).toFixed(0)}ms → ${JSON.stringify(text.trim())}`)
+  log.debug(`  [reformulate] done — ${(performance.now() - start).toFixed(0)}ms → ${JSON.stringify(text.trim())}`)
 
   const lines = text
     .split('\n')
@@ -116,7 +118,7 @@ export async function reformulateLLM(
   // follow-up the mangled name usually comes from the previous turn.
   const usable = deduped.filter(q => {
     if (!hasMangledToken(q, contextPart)) return true
-    console.warn(`  [reformulate] discarded mangled query ${JSON.stringify(q)}`)
+    log.warn(`  [reformulate] discarded mangled query ${JSON.stringify(q)}`)
     return false
   })
 
@@ -130,9 +132,9 @@ export async function reformulateLLM(
   const alreadyCovered = usable.some(q => querySimilarity(queryTerms(q), rawTerms) >= QUERY_DUPLICATE_THRESHOLD)
   const roomForNet = queryLimit - (usable.length + 1) >= FOLLOW_UP_RESERVE
   if (rawIsUsable && !alreadyCovered && !roomForNet) {
-    console.log(`  [reformulate] search limit is tight — skipping raw-query safety net`)
+    log.debug(`  [reformulate] search limit is tight — skipping raw-query safety net`)
   } else if (rawIsUsable && !alreadyCovered) {
-    console.log(`  [reformulate] adding raw query as safety net: ${JSON.stringify(raw)}`)
+    log.debug(`  [reformulate] adding raw query as safety net: ${JSON.stringify(raw)}`)
     usable.push(raw)
   }
 

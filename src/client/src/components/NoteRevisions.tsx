@@ -18,9 +18,11 @@ export function NoteRevisions({ noteId, version, onRestored }: { noteId: string;
 
   useEffect(() => {
     let current = true
-    fetchNoteRevisions(noteId).then(r => { if (current) setRevisions(r) }).catch(() => {})
+    fetchNoteRevisions(noteId)
+      .then(r => { if (current) setRevisions(r) })
+      .catch(e => { if (current) setError(errorMessage(t, e, t('revisions.loadFailed'))) })
     return () => { current = false }
-  }, [noteId, version])
+  }, [noteId, version, t])
 
   async function restore(rev: NoteRevision) {
     if (!await confirm({ message: t('revisions.restoreConfirm'), confirmLabel: t('revisions.restore') })) return
@@ -33,7 +35,7 @@ export function NoteRevisions({ noteId, version, onRestored }: { noteId: string;
     }
   }
 
-  if (!revisions.length) return null
+  if (!revisions.length) return error ? <p className="text-xs text-red-400">{error}</p> : null
   return (
     <details className="group">
       <summary className="cursor-pointer list-none text-xs font-medium uppercase tracking-wide text-gray-500 hover:text-gray-300 flex items-center gap-1">

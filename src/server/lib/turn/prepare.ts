@@ -9,6 +9,7 @@ import { buildMemoryBlock, buildChatFileBlock, buildCollectionBlock, buildNotesB
 import { contextCharBudget } from '../trim-messages.ts'
 import { hasAttachment } from '../../../shared/context.ts'
 import { userQueryOf, additionalInstructions, type TurnContext, type TurnMessage } from './context.ts'
+import { log } from '../log.ts'
 
 /** Token budget for the collections picked this request, or 0 when none are.
  *
@@ -48,8 +49,6 @@ export async function prepareResearch(ctx: TurnContext) {
   return { ...gathered, processedUrls, showThinking, researchModel, searchBudget, urlContextChars, fetchSummarize, compressHistory }
 }
 
-/** Whether the mode shows its thinking, and the model that researches: the thinking model in
- *  thorough mode when the user has it on, else the chat model. */
 /** The space's memory without its resource excerpts, for turns that read the resources another way
  *  (Whole collection, Explore); empty outside a space. */
 export async function spaceMemoryOnly(ctx: TurnContext, query: string): Promise<string> {
@@ -58,6 +57,8 @@ export async function spaceMemoryOnly(ctx: TurnContext, query: string): Promise<
   return (await buildMemoryBlock(ctx.spaceId, budget, 0, query, undefined, ctx.includeMemoryIds, ctx.locked)).block
 }
 
+/** Whether the mode shows its thinking, and the model that researches: the thinking model in
+ *  thorough mode when the user has it on, else the chat model. */
 export function thinkingFor(ctx: TurnContext) {
   const showThinkingSettings = (ctx.settings.showThinking ?? { balanced: false, thorough: false }) as { balanced: boolean; thorough: boolean }
   const showThinking = ctx.focusMode === 'balanced' ? showThinkingSettings.balanced
@@ -146,7 +147,7 @@ async function prefetchUrlsFromMessage(text: string, hasAttachment: boolean, max
   if (hasAttachment) return []
   const urls = extractUrls(text)
   if (!urls.length) return []
-  console.log(`  [fetch-url] pre-fetching ${urls.length} URL(s): ${urls.join(', ')}`)
+  log.debug(`  [fetch-url] pre-fetching ${urls.length} URL(s): ${urls.join(', ')}`)
   return Promise.all(urls.map(async url => ({ url, content: await fetchUrlAllPages(url, maxPages) })))
 }
 
@@ -164,14 +165,14 @@ async function runReformulateAndPreSearch(
   const engineErrors = () => [...errByEngine.values()]
   try {
     if (hasAttachment) {
-      console.log(`  [chat] attachment detected — skipping reformulation/pre-search`)
+      log.info(`  [chat] attachment detected — skipping reformulation/pre-search`)
       return {}
     }
     const queryReformulation = await getAppSetting('query_reformulation', 'true').then(v => v === 'true')
     if (!queryReformulation) {
       const q = userQueryOf(msgsForReformulate)
       if (!q) return {}
-      console.log(`  [reformulate] disabled — using raw query: ${JSON.stringify(q.slice(0, 80))}`)
+      log.debug(`  [reformulate] disabled — using raw query: ${JSON.stringify(q.slice(0, 80))}`)
       const initialResults = await webSearch(q, 6, categories, collect, searchBudget)
       return { initialQueries: [q], initialResults, engineErrors: engineErrors() }
     }
@@ -185,7 +186,7 @@ async function runReformulateAndPreSearch(
     const found = await webSearchMulti(queries, countEach, categories, collect, searchBudget)
     return { initialQueries: queries, initialResults: await rerankSearchResults(userQueryOf(msgsForReformulate), found), engineErrors: engineErrors() }
   } catch (e) {
-    console.error('[reformulate] error:', e)
+    log.error('[reformulate] error:', e)
     return {}
   }
 }

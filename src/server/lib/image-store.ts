@@ -3,13 +3,15 @@ import type { Dirent } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import pkg from '../../../package.json' with { type: 'json' }
 import { markPng } from '../../shared/ai-provenance.ts'
+import { log } from './log.ts'
+import { config } from './config.ts'
 
 /** Provenance recorded in every generated image's metadata — EU AI Act Art 50(2). */
 export const IMAGE_CREATOR_TOOL = `Queriocity ${pkg.version}`
 
 // Diffusion runs are slow by nature (high step counts, large sizes, a shared GPU), so this
 // only catches a genuinely stuck server rather than bounding normal work.
-export const IMAGE_TIMEOUT_MS = parseInt(process.env.IMAGE_TIMEOUT_MS ?? '300000', 10)
+export const IMAGE_TIMEOUT_MS = config.imageTimeoutMs
 
 /** Read per call, not captured at module load.
  *
@@ -20,22 +22,13 @@ export const imageStorageDir = (): string => process.env.IMAGE_STORAGE_DIR ?? '/
 
 /** Validated here rather than with a bare parseInt: these reach the diffusion server, and a NaN
  *  or zero produces a confusing remote error rather than an obvious local one. */
-export function stepCount(raw: string | undefined, fallback: number): number {
-  const n = parseInt(raw ?? '', 10)
-  return Number.isFinite(n) && n > 0 ? n : fallback
-}
-
 /** Inference steps per quality tier. Configurable because the right values are a property of the
  *  model, not of this app: a timestep-distilled model (schnell, turbo, LCM) wants a handful, an
  *  SD1.5-era one wants 25+. Defaults suit a guidance-distilled FLUX-class model.
  *
  *  The server owns these — the quality wording in the prompt template deliberately names no
  *  numbers, so changing the env cannot leave a stale figure in the UI. */
-export const IMAGE_STEPS = {
-  draft: stepCount(process.env.IMAGE_STEPS_DRAFT, 8),
-  balanced: stepCount(process.env.IMAGE_STEPS_BALANCED, 16),
-  high: stepCount(process.env.IMAGE_STEPS_HIGH, 24),
-}
+export const IMAGE_STEPS = config.imageSteps
 
 export type ImageQuality = keyof typeof IMAGE_STEPS
 
@@ -72,14 +65,11 @@ export const randomSeed = (): number => Math.floor(Math.random() * (SEED_MAX + 1
  *  where they are first-class fields, and is what stable-diffusion.cpp and A1111 both expose. */
 export type ImageApi = 'openai' | 'sdapi'
 
-export const IMAGE_API: ImageApi =
-  process.env.IMAGE_API?.trim().toLowerCase() === 'sdapi' ? 'sdapi' : 'openai'
+export const IMAGE_API: ImageApi = config.imageApi
 
 /** Only meaningful under `sdapi`; the OpenAI schema has nowhere to put it. Unset leaves the
  *  server's own default alone rather than guessing a value that suits one model family. */
-export const IMAGE_CFG_SCALE = process.env.IMAGE_CFG_SCALE
-  ? parseFloat(process.env.IMAGE_CFG_SCALE)
-  : undefined
+export const IMAGE_CFG_SCALE = config.imageCfgScale
 
 // Memo of image directories already mkdir'd, to skip the syscall. One entry per user, so it
 // only needs a sanity bound rather than real eviction.
@@ -99,7 +89,7 @@ export async function saveGeneratedImage(userId: string, bytes: Uint8Array): Pro
   }
   const filename = `${randomUUID()}.png`
   await writeFile(`${dir}/${filename}`, markPng(bytes, IMAGE_CREATOR_TOOL, process.env.IMAGE_MODEL))
-  console.log(`  [image] saved ${userId}/${filename}`)
+  log.info(`  [image] saved ${userId}/${filename}`)
   return `/images/${userId}/${filename}`
 }
 
@@ -136,7 +126,7 @@ export async function deleteSessionImages(contents: string[]): Promise<void> {
   await Promise.all([...paths].map(p =>
     unlink(p).catch(() => {}) // ignore missing files
   ))
-  console.log(`  [image] deleted ${paths.size} file(s) for session`)
+  log.info(`  [image] deleted ${paths.size} file(s) for session`)
 }
 
 /** Delete images a regenerate has just orphaned — those in the old answer but not the new one.
@@ -149,7 +139,7 @@ export async function deleteSupersededImages(oldContent: string, newContent: str
   const gone = [...imageUrlsIn([oldContent])].filter(url => !kept.has(url))
   if (!gone.length) return
   await Promise.all(gone.map(url => unlink(pathOf(url)).catch(() => {})))
-  console.log(`  [image] deleted ${gone.length} superseded file(s)`)
+  log.info(`  [image] deleted ${gone.length} superseded file(s)`)
 }
 
 /** Delete a user's entire image directory.
@@ -194,7 +184,7 @@ export async function purgeOrphanImages(referenced: Set<string>): Promise<Orphan
   } catch {
     // Nothing generated yet, or storage not configured. Said out loud rather than passed over in
     // silence, so "did the sweep run?" is never a question the log leaves open.
-    console.log(`  [image] orphan sweep — no image directory at ${imageStorageDir()}, nothing to check`)
+    log.info(`  [image] orphan sweep — no image directory at ${imageStorageDir()}, nothing to check`)
     return result
   }
 
@@ -220,7 +210,7 @@ export async function purgeOrphanImages(referenced: Set<string>): Promise<Orphan
   }
 
   const held = result.heldBack ? `, ${result.heldBack} too recent to judge` : ''
-  console.log(result.deleted
+  log.info(result.deleted
     ? `  [image] orphan sweep — ${result.scanned} file(s) on disk, ${result.deleted} unreferenced and removed${held}`
     : `  [image] orphan sweep — ${result.scanned} file(s) on disk, all referenced, nothing to remove${held}`)
   return result

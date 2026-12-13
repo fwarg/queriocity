@@ -857,6 +857,20 @@ document is sent there in the very first request, before any tool could exist. Q
 startup when those endpoints are not local. For a document that must not leave your machine at all,
 the model server has to be on it.
 
+**Nor does it change what can read your screen.** A locked chat controls what the server sends out.
+It does not control the device showing the answer. AI assistants built into the operating system
+(Gemini on Android and ChromeOS, Siri's Onscreen Awareness, Windows Recall) can read what is on
+screen. AI features built into the browser (Gemini in Chrome, Copilot in Edge), and AI extensions
+you have installed, can read the page itself. A web page cannot block either: browsers offer no
+equivalent of an app's screenshot protection. For confidential work:
+- Turn off the assistant's screen access on the device.
+- Use a browser profile with no AI extensions.
+- On Windows, use a private window, which Recall skips in supported browsers.
+- Turn on **Settings → Hide locked chats when away**. It covers a locked chat with a blank screen
+  whenever the window is hidden or loses focus. That keeps it out of screenshots and app-switcher
+  previews, and away from assistants opened over another window. It does not stop the browser's own
+  AI or extensions, which read the page itself.
+
 ---
 
 ## Prompt templates
@@ -1478,7 +1492,7 @@ In **Admin → Users**, each user's **Models ▾** fold-out switches model picki
 
 ## Environment variables
 
-Create a `.env` file (or set variables in your shell):
+Create a `.env` file (or set variables in your shell): An empty value (`NAME=`) counts as unset and gets the default; a number that does not parse also gets the default. Except where noted, a change takes effect on restart.
 
 ```dotenv
 # ── Unified base URL (optional shorthand) ────────────────────────────────────
@@ -1656,7 +1670,7 @@ JWT_SECRET=change-me-in-production-32chars!!
 #                                            # then client-forgeable.
 
 # ── Exfiltration controls (see "Preventing data exfiltration") ───────────────
-# CONTENT_SECURITY_POLICY=                   # replaces the app's default policy wholesale; empty
+# CONTENT_SECURITY_POLICY=                   # replaces the app's default policy wholesale; `off`
 #                                            # disables it. The default stops the browser loading
 #                                            # remote images out of an answer, which is otherwise a
 #                                            # silent way for conversation content to leave.
@@ -1667,8 +1681,12 @@ JWT_SECRET=change-me-in-production-32chars!!
 # ── Rate limits (per user, per minute; 0 disables one) ───────────────────────
 # RATE_LIMIT_CHAT_PER_MIN=30
 # RATE_LIMIT_SUGGEST_PER_MIN=60
-# RATE_LIMIT_IMAGE_PER_MIN=10
 # RATE_LIMIT_INGEST_PER_MIN=10
+
+# ── Logging ──────────────────────────────────────────────────────────────────
+# LOG_LEVEL=info                             # debug | info | warn | error. info: requests, each
+#                                            # turn's summary, jobs, admin actions; debug adds the
+#                                            # per-step trace (searches, fetches, rewrites)
 
 # ── Embedding reset ──────────────────────────────────────────────────────────
 # ALLOW_EMBED_RESET is obsolete and no longer read. Changing EMBED_DIMENSIONS
@@ -1941,6 +1959,15 @@ proxy — see [Preventing data exfiltration](#preventing-data-exfiltration) for 
 not add one here as well: two `Content-Security-Policy` headers are intersected by the browser, so
 a proxy-level copy can only break things the app already allows. Override it with the
 `CONTENT_SECURITY_POLICY` env var instead.
+
+**Hard requirements**, which the app assumes rather than checks:
+
+- **One instance.** Rate limits and running chats live in the process's memory, so two
+  instances behind one proxy each allow the full limit and cannot stop each other's runs.
+- **Reachable only through the proxy** when `TRUST_PROXY=true`. The app then believes the last
+  `X-Forwarded-For` hop, which anyone reaching the port directly can set to dodge login limits.
+- **HSTS comes from the proxy** (the `Strict-Transport-Security` line above). The app does not
+  send it, so serving the app's own port to browsers without a proxy leaves that out.
 
 ---
 
@@ -2271,11 +2298,11 @@ Hono server (Bun)
   ├── /api/history   — chat sessions + messages (pins, turn deletion) + memory lifecycle
   ├── /api/spaces    — spaces, per-space memories, compact, recreate
   ├── /api/admin     — user/invite management, system settings, model test
-  ├── /api/images     — serve generated images (per-user, auth-gated)
   ├── /api/templates  — custom prompt templates (CRUD, per-user)
   ├── /api/monitors   — monitors (CRUD, run, subscribe, global)
   ├── /api/feeds      — RSS feed catalog (served from news_feeds.json)
-  └── /api/users      — user settings, per-user memories (CRUD, suggest)
+  ├── /api/users      — user settings, per-user memories (CRUD, suggest)
+  └── /images/…       — generated images (per-user, auth-gated)
         │
         ├── SearXNG   (meta-search)
         ├── RSS feeds (fetched at monitor run time from news_feeds.json)

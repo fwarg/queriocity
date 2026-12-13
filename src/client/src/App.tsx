@@ -24,13 +24,15 @@ import { ChatsView, type ChatsTab } from './components/ChatsView.tsx'
 import { ChatHeader } from './components/ChatHeader.tsx'
 import { ChatSearchBar } from './components/ChatSearchBar.tsx'
 import { ExportMenu } from './components/ExportMenu.tsx'
+import { AwayShield, useAway } from './components/AwayShield.tsx'
 import { ResourcesView } from './components/ResourcesView.tsx'
 import {
   fetchHistory, fetchSession, deleteSession, updateSessionTitle, fetchFiles, updateSettings, fetchSpaces,
   createSpace, promoteCollection, updateSpace, deleteSpace, assignChatToSpace, fetchMonitors, activeRecipe,
 } from './lib/api.ts'
 import type { Resource, Space, SpaceKind, CustomTemplate } from './lib/api.ts'
-import { useChat } from './hooks/useChat.ts'
+import { useChat, type ReportedChat } from './hooks/useChat.ts'
+import { listChat } from './hooks/chat-flow.ts'
 import { useModelPicker } from './hooks/useModelPicker.ts'
 import { useChatSearch } from './hooks/useChatSearch.ts'
 import { useChatHistory, type Session } from './hooks/useChatHistory.ts'
@@ -154,12 +156,18 @@ export default function App() {
   const activeChatLocked = !!activeSession?.chatLocked
   const pickedLockedCollection = spaces.some(sp => sp.kind === 'collection' && sp.offline && selectedCollections.includes(sp.id))
   const turnLocked = activeSpaceLocked || activeChatLocked || pickedLockedCollection
+  // Covers a locked chat while the window is away, for users who opted in (components/AwayShield.tsx).
+  const away = useAway(currentUser?.settings?.obscureLocked === true && view === 'chat' && (activeSpaceLocked || activeChatLocked))
   /** Only spaces can hold a chat, so only spaces are offered as a destination for one. The server
    *  refuses a collection either way; this keeps the UI from proposing what it will refuse. */
   const chatSpaces = spaces.filter(sp => sp.kind === 'space')
 
   /** The id the server just gave a new chat, so receiving it is not taken for opening another chat. */
   const createdSessionRef = useRef<string | undefined>(undefined)
+  /** Counts chats opened, so a transcript that arrives after another was opened is dropped. */
+  const loadSeq = useRef(0)
+  /** Chats listed while still answering their first question, under a stand-in title. */
+  const provisionalChats = useRef(new Set<string>())
   const modelPicker = useModelPicker({
     focusMode,
     locked: turnLocked,
@@ -175,7 +183,7 @@ export default function App() {
     },
   })
 
-  const { messages, setMessages, context, setContext, togglePin, deleteTurn, streaming, streamingThinking, status, setStatus, answerTime, busy, submit, regenerate, cancel, reset, related, setRelated, steps, runStartedAt, approval, decideApproval } = useChat({
+  const { messages, setMessages, context, setContext, togglePin, deleteTurn, streaming, streamingThinking, status, setStatus, answerTime, failure, busy, submit, regenerate, cancel, reset, openChat, forgetChat, stopAllRuns, related, setRelated, steps, runStartedAt, approval, decideApproval, canRetry } = useChat({
     sessionId,
     focusMode,
     modelId: modelPicker.picked || undefined,
@@ -192,25 +200,17 @@ export default function App() {
     includeMemoryIds: pinnedMemoryIds.length ? pinnedMemoryIds : undefined,
     spaceId: activeSpaceId ?? undefined,
     followUpSuggestions: currentUser?.settings?.followUpSuggestions !== false,
-    onSessionCreated: (id, title, lockedBy) => {
-      createdSessionRef.current = id
-      setSessionId(id)
-      const lock = lockedBy ? { chatLocked: true, lockedBy } : {}
-      setSessions(prev => prev.some(s => s.id === id)
-        ? (lockedBy ? prev.map(s => s.id === id ? { ...s, ...lock } : s) : prev)
-        : [{ id, title, spaceId: activeSpaceId, ...lock }, ...prev])
-      if (lockedBy) setSpaceChats(prev => prev && prev.map(s => s.id === id ? { ...s, ...lock } : s))
-      if (activeSpaceId) {
-        setSpaces(sps => sps.map(sp => sp.id === activeSpaceId ? { ...sp, chatCount: sp.chatCount + 1 } : sp))
-        if (activeSpaceId === currentSpaceId) {
-          setSpaceChats(prev => prev && prev.some(s => s.id === id) ? prev : [{ id, title, spaceId: activeSpaceId }, ...(prev ?? [])])
-        }
-      }
+    onSessionCreated: chat => {
+      // Already the open chat when it was left and reopened while answering: not a switch to mark.
+      if (sessionId !== chat.sessionId) createdSessionRef.current = chat.sessionId
+      setSessionId(chat.sessionId)
+      noteChat(chat)
     },
     onSessionTitle: (id, title) => {
       setSessions(prev => prev.map(s => s.id === id ? { ...s, title } : s))
       setSpaceChats(prev => prev && prev.map(s => s.id === id ? { ...s, title } : s))
     },
+    onBackgroundSession: noteChat,
   })
 
   /** While idle the meter is sized for the next message's model, which a pick or a mode switch
@@ -241,9 +241,12 @@ export default function App() {
     // `activeSpaceIsCollection` is a dependency so promotion fills the list in without reopening.
     setSpaceChats(null)
     if (!currentSpaceId || activeSpaceIsCollection) return
+    // A slower answer for the space left behind must not fill in this one's list.
+    let current = true
     fetchHistory(history.sort, 0, currentSpaceId)
-      .then(({ items }) => setSpaceChats(items))
-      .catch(err => { setSpaceChats([]); setSpaceError(errorMessage(t, err, t('space.loadFailed'))) })
+      .then(({ items }) => { if (current) setSpaceChats(items) })
+      .catch(err => { if (!current) return; setSpaceChats([]); setSpaceError(errorMessage(t, err, t('space.loadFailed'))) })
+    return () => { current = false }
   }, [currentSpaceId, activeSpaceIsCollection])
 
   useEffect(() => {
@@ -255,6 +258,12 @@ export default function App() {
   const findInChat = useChatSearch({ messages, sessionId, shortcutEnabled: view === 'chat' && messages.length > 0 })
 
   async function handleLogout() {
+    // Every run goes with the user, stopped while the session can still authorise it.
+    await stopAllRuns()
+    reset()
+    loadSeq.current++
+    provisionalChats.current.clear()
+    setSessionId(undefined)
     await signOut()
     setSessions([])
     setFiles([])
@@ -276,22 +285,44 @@ export default function App() {
     setScopedDocument(null)
   }
 
+  /** Puts a chat a run reported into the lists of the space it started in, without opening it. */
+  function noteChat({ sessionId: id, title, lockedBy, spaceId, provisional }: ReportedChat) {
+    const known = sessions.some(s => s.id === id) || !!spaceChats?.some(s => s.id === id)
+    if (provisional && known) return
+    const standIn = provisionalChats.current.has(id)
+    if (provisional) provisionalChats.current.add(id)
+    else provisionalChats.current.delete(id)
+    const chat: Session = { id, title, spaceId: spaceId ?? null, ...(lockedBy && { chatLocked: true, lockedBy }) }
+    setSessions(prev => listChat(prev, chat, standIn))
+    if (spaceId && spaceId === currentSpaceId) setSpaceChats(prev => prev && listChat(prev, chat, standIn))
+    if (spaceId && !known) setSpaces(sps => sps.map(sp => sp.id === spaceId ? { ...sp, chatCount: sp.chatCount + 1 } : sp))
+  }
+
   function loadSession(id: string, title: string, addToHistory = true, fromMonitor = false) {
+    const seq = ++loadSeq.current
     setFocusMessageId(null)
     clearCollectionPicks()
     setSessionId(id)
     setIsMonitorSession(fromMonitor)
-    reset()
     setView('chat')
+    bumpHistory(id, title, addToHistory)
+    if (openChat(id)) return
     fetchSession(id)
-      .then(s => { setMessages(s.messages); setContext(s.context) })
-      .catch(err => setSpaceError(errorMessage(t, err, t('chat.loadFailed'))))
-    if (addToHistory) {
-      setSessions(prev => {
-        const existing = prev.find(s => s.id === id)
-        return [{ id, title, spaceId: existing?.spaceId ?? null }, ...prev.filter(s => s.id !== id)]
+      .then(s => {
+        if (seq !== loadSeq.current) return
+        setMessages(s.messages)
+        setContext(s.context)
       })
-    }
+      .catch(err => { if (seq === loadSeq.current) setSpaceError(errorMessage(t, err, t('chat.loadFailed'))) })
+  }
+
+  /** Recent chats, newest first: an opened chat moves to the top rather than being added again. */
+  function bumpHistory(id: string, title: string, addToHistory: boolean) {
+    if (!addToHistory) return
+    setSessions(prev => {
+      const existing = prev.find(s => s.id === id)
+      return [{ ...existing, id, title, spaceId: existing?.spaceId ?? null }, ...prev.filter(s => s.id !== id)]
+    })
   }
 
   /** Opens a chat at a given answer — "Saved from chat" on a note. */
@@ -301,6 +332,7 @@ export default function App() {
   }
 
   function newChat(inSpaceId?: string) {
+    loadSeq.current++
     clearCollectionPicks()
     setSessionId(undefined)
     setIsMonitorSession(false)
@@ -371,7 +403,11 @@ export default function App() {
   async function handleDeleteSession(id: string, e?: React.MouseEvent) {
     e?.stopPropagation()
     if (!await confirm({ message: t('chat.deleteConfirm'), confirmLabel: t('common.delete'), danger: true })) return
-    deleteSession(id).then(() => {
+    // The server bars what the run still produces from being stored. A chat that never got as far as
+    // being stored has nothing there to delete.
+    const unstored = forgetChat(id)
+    deleteSession(id).catch(err => { if (!unstored) throw err }).then(() => {
+      provisionalChats.current.delete(id)
       // The chat may be listed only in the open space's list, so resolve its space from either.
       const spaceOfChat = sessions.find(s => s.id === id)?.spaceId
         ?? spaceChats?.find(s => s.id === id)?.spaceId
@@ -394,7 +430,8 @@ export default function App() {
   }
 
   function handleCreateSpace(name: string, kind: SpaceKind) {
-    createSpace(name, kind).then(s => setSpaces(prev => [...prev, s])).catch(() => {})
+    createSpace(name, kind).then(s => setSpaces(prev => [...prev, s]))
+      .catch(err => setSpaceError(errorMessage(t, err, t('space.createFailed'))))
   }
 
   /** One-way, and stated as such before it happens: the server refuses the reverse. */
@@ -416,9 +453,11 @@ export default function App() {
       ? t('space.deleteLockedConfirm', { label, count: sp.chatCount })
       : t('space.deleteConfirm', { label })
     if (!await confirm({ message: warning, confirmLabel: t('common.delete'), danger: true })) return
+    // A locked space's chats go with it, the ones still answering included.
+    if (sp?.offline) for (const chat of [...sessions, ...(spaceChats ?? [])]) if (chat.spaceId === id) forgetChat(chat.id)
     deleteSpace(id).then(({ deletedChats }) => {
       setSpaces(prev => prev.filter(s => s.id !== id))
-      setSessions(prev => deletedChats > 0
+      setSessions(prev => deletedChats > 0 || sp?.offline
         ? prev.filter(s => s.spaceId !== id)
         : prev.map(s => s.spaceId === id ? { ...s, spaceId: null } : s))
       if (currentSpaceId === id) setCurrentSpaceId(null)
@@ -451,12 +490,22 @@ export default function App() {
       if (res.ok) return
       setSpaces(prev => prev.map(s => s.id === id ? { ...s, offline: !next } : s))
       setSpaceError(res.error ?? t('space.lockChangeFailed'))
-    }).catch(() => {})
+    }).catch(err => {
+      setSpaces(prev => prev.map(s => s.id === id ? { ...s, offline: !next } : s))
+      setSpaceError(errorMessage(t, err, t('space.lockChangeFailed')))
+    })
   }
 
   function handleSpaceRename(id: string, name: string) {
+    const before = spaces.find(s => s.id === id)?.name
+    const revert = (error: string) => {
+      if (before !== undefined) setSpaces(prev => prev.map(s => s.id === id && s.name === name ? { ...s, name: before } : s))
+      setSpaceError(error)
+    }
     setSpaces(prev => prev.map(s => s.id === id ? { ...s, name } : s))
-    updateSpace(id, { name }).catch(() => {})
+    updateSpace(id, { name })
+      .then(res => { if (!res.ok) revert(res.error ?? t('space.renameFailed')) })
+      .catch(err => revert(errorMessage(t, err, t('space.renameFailed'))))
   }
 
   function handleAssignToSpace(chatId: string, spaceId: string | null) {
@@ -575,6 +624,8 @@ export default function App() {
           querySuggestions={currentUser.settings?.querySuggestions !== false}
           followUpSuggestions={currentUser.settings?.followUpSuggestions !== false}
           userMemory={currentUser.settings?.userMemory === true}
+          researchFeedback={currentUser.settings?.researchFeedback === true}
+          obscureLocked={currentUser.settings?.obscureLocked === true}
           imageWatermark={currentUser.settings?.imageWatermark !== false}
           fontSize={currentUser.settings?.fontSize ?? 17}
           theme={currentUser.settings?.theme ?? DEFAULT_THEME}
@@ -800,6 +851,7 @@ export default function App() {
                   onDeleteTurn={busy ? undefined : deleteTurn}
                   focusMessageId={focusMessageId}
                   onNotesChanged={reloadFiles}
+                  feedbackEnabled={currentUser?.settings?.researchFeedback === true}
                   styleNoteTitle={selectedCollections.length ? t('recipe.styleNoteTitle', { name: selectedCollections.map(id => spaces.find(sp => sp.id === id)?.name).filter(Boolean).join(', ') }) : undefined}
                 />
               </ImageCaptionContext.Provider>
@@ -816,10 +868,12 @@ export default function App() {
                 {busy && runStartedAt !== null && <> · <Elapsed from={runStartedAt} /></>}
               </div>
             )}
-            {answerTime && !busy && (
-              <div className="px-4 py-1 text-xs text-gray-500 flex items-center gap-3">
-                <span>{answerTime}</span>
-                {messages.some(m => m.role === 'assistant') && (
+            {/* One line under the answer: how it went, and the way to ask again. A run that ended
+                with nothing gets the same row in red, so a failed question is never a dead end. */}
+            {(answerTime || failure) && !busy && (
+              <div className="px-4 py-1 text-xs flex items-center gap-3">
+                <span className={failure ? 'text-red-400' : 'text-gray-500'}>{failure ?? answerTime}</span>
+                {canRetry && (
                   <button
                     onClick={regenerate}
                     title={t('chat.retryTitle')}
@@ -884,6 +938,7 @@ export default function App() {
         )}
       </div>
     </div>
+    <AwayShield show={away} />
     </>
   )
 }

@@ -3,6 +3,7 @@ import { generateText } from 'ai'
 import type { ModelMessage } from 'ai'
 import type { ContextReport } from '../../shared/context.ts'
 import { getSmallModel, SMALL_MODEL_INPUT_CHARS, CHARS_PER_TOKEN, estimateTokens as estimate, tokensToChars } from './llm.ts'
+import { log } from './log.ts'
 
 // Fraction of the model's context window budgeted for input (system + history + tool content);
 // the remainder is reserved for the model's own output.
@@ -123,9 +124,9 @@ export interface TrimResult {
 // Pass systemPrompt so its cost is reserved from the budget.
 export function trimMessages(messages: ModelMessage[], maxTokens: number, systemPrompt = '', pinned = NO_PINS): TrimResult {
   const { kept, dropped, systemCost, budget, report } = splitForTrim(messages, maxTokens, systemPrompt, pinned)
-  if (budget <= 0) console.warn(`[chat] system prompt alone (~${systemCost} tok) exceeds context budget ${maxTokens}`)
-  else if (dropped.length > 0) console.warn(`[chat] context trim: dropped ${dropped.length} oldest messages (system ~${systemCost} tok, budget ${budget} tok${pinned.size ? `, ${pinned.size} pinned kept` : ''})`)
-  if (report.pinnedTruncated) console.warn(`[chat] context trim: pinned messages alone exceed the budget — shortened`)
+  if (budget <= 0) log.warn(`[chat] system prompt alone (~${systemCost} tok) exceeds context budget ${maxTokens}`)
+  else if (dropped.length > 0) log.warn(`[chat] context trim: dropped ${dropped.length} oldest messages (system ~${systemCost} tok, budget ${budget} tok${pinned.size ? `, ${pinned.size} pinned kept` : ''})`)
+  if (report.pinnedTruncated) log.warn(`[chat] context trim: pinned messages alone exceed the budget — shortened`)
   return { messages: kept, report }
 }
 
@@ -168,11 +169,11 @@ export async function compressMessages(
 ): Promise<CompressResult> {
   const { kept, dropped, droppedIdx, systemCost, budget, report } = splitForTrim(messages, maxTokens, systemPrompt, pinned)
   const hardDrop = (why: string) => {
-    console.warn(`[chat] context trim: dropped ${dropped.length} oldest messages (system ~${systemCost} tok, budget ${budget} tok) — ${why}, hard-dropped`)
+    log.warn(`[chat] context trim: dropped ${dropped.length} oldest messages (system ~${systemCost} tok, budget ${budget} tok) — ${why}, hard-dropped`)
     return { messages: kept, report }
   }
   if (budget <= 0) {
-    console.warn(`[chat] system prompt alone (~${systemCost} tok) exceeds context budget ${maxTokens}`)
+    log.warn(`[chat] system prompt alone (~${systemCost} tok) exceeds context budget ${maxTokens}`)
     return { messages: kept, report }
   }
   if (dropped.length === 0) return { messages: kept, report }
@@ -182,7 +183,7 @@ export async function compressMessages(
   const parts = dropped.map(m => `${m.role}: ${typeof m.content === 'string' ? m.content : JSON.stringify(m.content)}`)
   try {
     const { stored, how } = await updateSummary(parts, summaryBudgetChars, previous)
-    console.log(`  [chat] history compressed: dropped ${dropped.length} messages → summary ${stored.summary.length}c (${how}) in ${(performance.now() - start).toFixed(0)}ms`)
+    log.info(`  [chat] history compressed: dropped ${dropped.length} messages → summary ${stored.summary.length}c (${how}) in ${(performance.now() - start).toFixed(0)}ms`)
     const lost = Math.min(stored.lost, droppedIdx.length)
     return {
       messages: kept,
@@ -218,7 +219,7 @@ async function buildSummary(parts: string[], hashes: string[], budgetChars: numb
   const maxInputChars = MAX_HISTORY_COMPRESS_CHUNKS * SMALL_MODEL_INPUT_CHARS
   const input = fullInput.length > maxInputChars ? fullInput.slice(fullInput.length - maxInputChars) : fullInput
   if (fullInput.length > maxInputChars) {
-    console.log(`  [chat] history compression: dropped range too large (${fullInput.length}c) for ${MAX_HISTORY_COMPRESS_CHUNKS} chunks — summarizing only the most recent ${maxInputChars}c`)
+    log.info(`  [chat] history compression: dropped range too large (${fullInput.length}c) for ${MAX_HISTORY_COMPRESS_CHUNKS} chunks — summarizing only the most recent ${maxInputChars}c`)
   }
   const summary = await summarizeHistory(input, budgetChars)
   return { summary, hashes, lost: lostCount(parts, fullInput.length - input.length) }

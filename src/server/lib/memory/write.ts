@@ -8,6 +8,8 @@ import { getSmallModel, SMALL_MODEL_INPUT_CHARS } from '../llm.ts'
 import { embedTexts } from '../embeddings.ts'
 import { type MemorySource, type RankableSource, type MemoryFact, MEMORY_MAX_SOURCES, slimSource, dedupeByUrl, unionSources, pickFallbackSources, mapFactCitations } from './sources.ts'
 import { getSpaceMemories, embedMemory, backfillMemoryEmbeddings, nearestMemoryIds } from './store.ts'
+import { log } from '../log.ts'
+import { nowSeconds } from '../epoch.ts'
 
 type MemoryRow = Awaited<ReturnType<typeof getSpaceMemories>>[number]
 
@@ -33,10 +35,10 @@ async function conflictCandidates(existing: MemoryRow[], facts: string[]): Promi
       for (const id of nearestMemoryIds(embedding, scope, 5)) picked.add(id)
     }
   } catch (e) {
-    console.error('  [memory] conflict candidate lookup failed:', e)
+    log.error('  [memory] conflict candidate lookup failed:', e)
     return []
   }
-  return [...picked].map(id => byId.get(id)!).filter(Boolean)
+  return [...picked].flatMap(id => byId.get(id) ?? [])
 }
 
 /** Output: a JSON array, one `{ i, op, target? }` per new fact in order; `op` is ADD, UPDATE or NOOP. */
@@ -94,7 +96,7 @@ async function planMemoryWrites(facts: MemoryFact[], candidates: MemoryRow[]): P
     }
     return writes
   } catch (e) {
-    console.error('  [memory] write planning failed, adding all facts:', e)
+    log.error('  [memory] write planning failed, adding all facts:', e)
     return fallback
   }
 }
@@ -136,7 +138,7 @@ export async function saveMemories(
     await saveMemory(spaceId, w.fact, source, sessionId, w.sources)
     added++
   }
-  console.log(`  [memory] saved ${added} added, ${updated} updated, ${skipped} redundant (${candidates.length} candidates considered)`)
+  log.info(`  [memory] saved ${added} added, ${updated} updated, ${skipped} redundant (${candidates.length} candidates considered)`)
 }
 
 /** Save a memory with basic dedup (exact substring match). */
@@ -181,7 +183,7 @@ export async function saveMemory(
     // The cited pages were fetched live moments ago, so "last seen good" is now. Memories with no
     // web sources (manual, tool calls that read nothing) stay unverified.
     sources: capped ?? null,
-    checkedAt: capped ? Math.floor(Date.now() / 1000) : null,
+    checkedAt: capped ? nowSeconds() : null,
     createdAt: now, updatedAt: now,
   })
   await embedMemory(id, trimmed)
@@ -239,5 +241,5 @@ export async function extractMemoriesPostHoc(
   // One planning call for the whole batch: routing each fact through saveMemory individually
   // would cost an extra small-model round-trip per fact on every turn.
   await saveMemories(spaceId, facts, 'extraction', sessionId)
-  console.log(`  [memory] post-hoc extracted ${facts.length} facts in ${Math.round(performance.now() - t0)}ms (small model)`)
+  log.info(`  [memory] post-hoc extracted ${facts.length} facts in ${Math.round(performance.now() - t0)}ms (small model)`)
 }

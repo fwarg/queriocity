@@ -10,6 +10,7 @@ import {
 } from '../lib/auth.ts'
 import { getUserMemories, saveUserMemory, deleteUserMemory, embedMemory, suggestUserMemories } from '../lib/memory/index.ts'
 import { userSettingsSchema } from '../../shared/user-settings.ts'
+import { log } from '../lib/log.ts'
 
 export const usersRouter = new Hono<AppEnv>()
 
@@ -45,7 +46,7 @@ usersRouter.post('/password', zValidator('json', z.object({
     })
     setCookie(c, AUTH_COOKIE, token, COOKIE_OPTIONS)
   }
-  console.log(`  [auth] password changed for user ${userId}`)
+  log.info(`  [auth] password changed for user ${userId}`)
   return c.json({ ok: true })
 })
 
@@ -131,11 +132,11 @@ usersRouter.post('/memories/suggest', async (c) => {
       const suggestions = await suggestUserMemories(userId, sessionLimit, (done, total) => send({ processing: done, total }))
       send({ done: true, suggestions })
     } catch (e) {
-      console.error('[user-memory suggest]', e)
+      log.error('[user-memory suggest]', e)
       send({ done: true, suggestions: [], error: 'Suggestion scan failed' })
     }
     ctrl.close()
-  })().catch(e => { console.error('[user-memory suggest] stream error:', e); ctrl.close() })
+  })().catch(e => { log.error('[user-memory suggest] stream error:', e); ctrl.close() })
 
   return new Response(body, {
     headers: {

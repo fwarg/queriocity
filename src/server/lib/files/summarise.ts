@@ -2,6 +2,7 @@ import { eq } from 'drizzle-orm'
 import { db, uploadedFiles, getAppSetting } from '../db.ts'
 import { generateText } from 'ai'
 import { getSmallModel, SMALL_MODEL_INPUT_CHARS } from '../llm.ts'
+import { log } from '../log.ts'
 
 /** A one-line summary and a few topics per resource, so a library of two hundred documents can be
  *  read at a glance instead of by filename.
@@ -60,6 +61,6 @@ export async function describeResource(fileId: string, text: string): Promise<vo
       .set({ summary: described.summary, topics: JSON.stringify(described.topics) })
       .where(eq(uploadedFiles.id, fileId))
   } catch (e) {
-    console.warn(`  [summarise] skipped for ${fileId}: ${e instanceof Error ? e.message : e}`)
+    log.warn(`  [summarise] skipped for ${fileId}: ${e instanceof Error ? e.message : e}`)
   }
 }

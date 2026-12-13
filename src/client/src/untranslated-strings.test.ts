@@ -9,6 +9,8 @@
  *  three attributes a person reads (a `title` tooltip, a `placeholder`, an `aria-label` a screen
  *  reader speaks), copy parked in a data array, and `<option>` children.
  *
+ *  `{…}` interpolations are cut out before matching, so text around one is still seen.
+ *
  *  Two known gaps, both deliberate. A literal passed to `setStatus(...)` is not caught — widening
  *  that far flags every internal string in the file, and a check people switch off protects
  *  nothing. And only `.tsx` under this directory is read, so copy that lives in a `.ts` data
@@ -55,6 +57,14 @@ const BARE_TEXT = /^\s{4,}([A-ZÅÄÖ][a-zA-Z0-9'’ ,.…—–()?!&/-]{3,})$/
  *  prose has ". " or a final ".", never `.word`, and puts a space before an opening bracket. */
 const CODE_LIKE = /\.\w|\w\(/
 
+/** A short label after a `+`, e.g. `+ Add`, alone on its line or inline: under the four letters BARE_TEXT asks for, but the
+ *  `+` marks it as a button label rather than code. */
+const PLUS_TEXT = /^\s{4,}\+\s*([A-ZÅÄÖ][a-zA-Z]{2,})$/
+const INLINE_PLUS_TEXT = />\+\s*([A-ZÅÄÖ][a-zA-Z]{2,})</g
+
+/** `{…}` interpolations removed, so `Tagged resources ({n})` is judged on its words. */
+const withoutInterpolations = (line: string) => line.replace(/\{[^{}]*\}/g, '')
+
 /** JSX text inline between tags, e.g. `<h2 …>Chats</h2>`. */
 const INLINE_TEXT = />([A-ZÅÄÖ][^<>{}\n]{3,})</g
 
@@ -92,9 +102,12 @@ function findLiterals(path: string): Finding[] {
 
   readFileSync(path, 'utf8').split('\n').forEach((line, i) => {
     if (isCommentLine(line)) return
-    const bare = BARE_TEXT.exec(line)
+    const bare = BARE_TEXT.exec(withoutInterpolations(line))
     if (bare && !CODE_LIKE.test(bare[1])) record(i + 1, bare[1])
-    for (const m of line.matchAll(INLINE_TEXT)) record(i + 1, m[1])
+    const plus = PLUS_TEXT.exec(line)
+    if (plus) record(i + 1, plus[1])
+    for (const m of withoutInterpolations(line).matchAll(INLINE_TEXT)) record(i + 1, m[1])
+    for (const m of line.matchAll(INLINE_PLUS_TEXT)) record(i + 1, m[1])
     for (const m of line.matchAll(READABLE_ATTR)) record(i + 1, m[1])
     for (const m of line.matchAll(LABEL_PROP)) record(i + 1, m[1])
     for (const m of line.matchAll(OPTION_TEXT)) if (hasWords(m[1])) record(i + 1, m[1])

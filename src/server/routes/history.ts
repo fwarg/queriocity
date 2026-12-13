@@ -1,7 +1,8 @@
 import { Hono } from 'hono'
-import { db, sqlite, chatSessions, messages, spaces, spaceMemories, monitorRuns } from '../lib/db.ts'
+import { db, sqlite, chatSessions, messages, spaces, spaceMemories, monitorRuns, users, parseSettings } from '../lib/db.ts'
 import { eq, and, desc, ne, count, isNull, or, sql, inArray } from 'drizzle-orm'
 import { zValidator } from '@hono/zod-validator'
+import { HISTORY_SEARCH_MAX } from '../../shared/limits.ts'
 import { z } from 'zod'
 import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
 import { COLLECTION_HOLDS_NO_CHATS } from '../lib/ownership.ts'
@@ -10,6 +11,10 @@ import { deleteSessionImages } from '../lib/image-store.ts'
 import { canMoveChat } from '../lib/space-lock.ts'
 import { deindexContent, deindexSession, indexSession } from '../lib/chat-indexer.ts'
 import { parseLockedBy } from '../lib/files/confidential.ts'
+import { discardRun } from '../lib/stream-buffer.ts'
+import { feedbackFor, setFeedback, deleteFeedback } from '../lib/feedback.ts'
+import { FEEDBACK_REASONS, FEEDBACK_COMMENT_MAX } from '../../shared/feedback.ts'
+import { log } from '../lib/log.ts'
 
 export const historyRouter = new Hono<AppEnv>()
 
@@ -86,8 +91,8 @@ historyRouter.get('/search', async (c) => {
     LEFT JOIN monitor_runs mr ON mr.session_id = cs.id
     WHERE messages_fts MATCH ? AND ${LISTED_CHAT}`
   const results = fts
-    ? sqlite.prepare(`${byTitle} UNION ${byContent} ORDER BY updatedAt DESC LIMIT 100`).all(userId, like, fts, userId)
-    : sqlite.prepare(`${byTitle} ORDER BY updatedAt DESC LIMIT 100`).all(userId, like)
+    ? sqlite.prepare(`${byTitle} UNION ${byContent} ORDER BY updatedAt DESC LIMIT ${HISTORY_SEARCH_MAX}`).all(userId, like, fts, userId)
+    : sqlite.prepare(`${byTitle} ORDER BY updatedAt DESC LIMIT ${HISTORY_SEARCH_MAX}`).all(userId, like)
   return c.json((results as Array<{ lockedBy: string | null }>).map(withLockReasons))
 })
 
@@ -109,7 +114,30 @@ historyRouter.get('/:id', async (c) => {
   const byMessage = new Map<string, Array<{ id: string; title: string }>>()
   for (const n of notes) byMessage.set(n.messageId, [...(byMessage.get(n.messageId) ?? []), { id: n.id, title: n.title }])
 
-  return c.json({ session, messages: msgs.map(m => ({ ...m, savedNotes: byMessage.get(m.id) ?? [] })) })
+  const feedback = feedbackFor(id)
+
+  return c.json({ session, messages: msgs.map(m => ({ ...m, savedNotes: byMessage.get(m.id) ?? [], feedback: feedback.get(m.id) })) })
+})
+
+const feedbackSchema = z.object({
+  rating: z.union([z.literal(1), z.literal(-1), z.null()]),
+  reasons: z.array(z.enum(FEEDBACK_REASONS)).max(FEEDBACK_REASONS.length).transform(r => [...new Set(r)]),
+  comment: z.string().max(FEEDBACK_COMMENT_MAX),
+})
+
+/** Rates one answer. Refused unless the user opted in: the setting is the consent to keep it. */
+historyRouter.put('/:id/messages/:mid/feedback', zValidator('json', feedbackSchema), async (c) => {
+  const userId = c.get('userId')
+  const id = c.req.param('id')
+  const mid = c.req.param('mid')
+  const user = await db.select({ settings: users.settings }).from(users).where(eq(users.id, userId)).get()
+  if (parseSettings(user?.settings ?? '{}').researchFeedback !== true) return c.json({ error: 'Answer feedback is turned off in your settings' }, 403)
+  const answer = await db.select({ id: messages.id }).from(messages)
+    .innerJoin(chatSessions, eq(chatSessions.id, messages.sessionId))
+    .where(and(eq(messages.id, mid), eq(messages.sessionId, id), eq(messages.role, 'assistant'), eq(chatSessions.userId, userId))).get()
+  if (!answer) return c.json({ error: 'Not found' }, 404)
+  setFeedback(id, mid, c.req.valid('json'))
+  return c.json({ ok: true })
 })
 
 /** Pins or unpins one message: a pinned message is kept in full when the chat outgrows the context. */
@@ -137,12 +165,13 @@ historyRouter.delete('/:id/messages', zValidator('json', z.object({ ids: z.array
 
   const deleted = await db.delete(messages)
     .where(and(eq(messages.sessionId, id), inArray(messages.id, c.req.valid('json').ids)))
-    .returning({ content: messages.content })
+    .returning({ id: messages.id, content: messages.content })
   if (!deleted.length) return c.json({ error: 'Not found' }, 404)
+  deleteFeedback(deleted.map(m => m.id))
   // The stored report indexes into the old message list; the next turn writes a fresh one.
   await db.update(chatSessions).set({ contextReport: null }).where(eq(chatSessions.id, id))
   for (const m of deleted) deindexContent(id, m.content)
-  deleteSessionImages(deleted.map(m => m.content)).catch(e => console.error('[image] cleanup failed:', e))
+  deleteSessionImages(deleted.map(m => m.content)).catch(e => log.error('[image] cleanup failed:', e))
   return c.json({ ok: true })
 })
 
@@ -198,9 +227,9 @@ historyRouter.patch('/:id', zValidator('json', z.object({
       const { userContent, assistantContent, sources } = retroExtractionInputs(msgs)
       if (userContent) {
         extractMemoriesPostHoc(body.spaceId, id, userContent, assistantContent, sources)
-          .catch(e => console.error('[memory] retroactive extraction failed:', e))
+          .catch(e => log.error('[memory] retroactive extraction failed:', e))
       }
-      indexSession(id).catch(e => console.error('[chat-index] retroactive index failed:', e))
+      indexSession(id).catch(e => log.error('[chat-index] retroactive index failed:', e))
     }
   }
 
@@ -223,9 +252,9 @@ historyRouter.post('/:id/recreate-memories', async (c) => {
   const { userContent, assistantContent, sources } = retroExtractionInputs(msgs)
   if (userContent) {
     extractMemoriesPostHoc(session.spaceId, id, userContent, assistantContent, sources)
-      .catch(e => console.error('[memory] recreate extraction failed:', e))
+      .catch(e => log.error('[memory] recreate extraction failed:', e))
   }
-  indexSession(id).catch(e => console.error('[chat-index] reindex failed:', e))
+  indexSession(id).catch(e => log.error('[chat-index] reindex failed:', e))
 
   return c.json({ ok: true })
 })
@@ -237,13 +266,15 @@ historyRouter.delete('/:id', async (c) => {
   const session = await db.select().from(chatSessions)
     .where(and(eq(chatSessions.id, id), eq(chatSessions.userId, userId))).get()
 
-  if (!session) return c.json({ error: 'Not found' }, 404)
+  // A chat still answering its first question has no row yet, only a run.
+  const discarded = discardRun(id, userId)
+  if (!session) return discarded ? c.json({ ok: true }) : c.json({ error: 'Not found' }, 404)
 
   const msgs = await db.select({ content: messages.content }).from(messages).where(eq(messages.sessionId, id))
   deindexSession(id)
   await db.delete(spaceMemories).where(and(eq(spaceMemories.sessionId, id), ne(spaceMemories.source, 'manual')))
   await db.delete(chatSessions).where(eq(chatSessions.id, id))
-  deleteSessionImages(msgs.map(m => m.content)).catch(e => console.error('[image] cleanup failed:', e))
+  deleteSessionImages(msgs.map(m => m.content)).catch(e => log.error('[image] cleanup failed:', e))
 
   return c.json({ ok: true })
 })

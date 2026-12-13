@@ -108,7 +108,8 @@ export function linksOf(userId: string, resourceId: string): { links: OutgoingLi
     WHERE rl.dst_id = ? AND f.user_id = ? ORDER BY f.filename
   `).all(resourceId, userId) as LinkRef[]
   return {
-    links: out.map(o => ({ title: o.title, target: o.id ? { id: o.id, filename: o.filename!, kind: o.kind!, origin: o.origin } : null })),
+    // A joined row has all of id, filename and kind, or none of them.
+    links: out.map(o => ({ title: o.title, target: o.id && o.filename && o.kind ? { id: o.id, filename: o.filename, kind: o.kind, origin: o.origin } : null })),
     backlinks,
   }
 }

@@ -11,9 +11,11 @@ import type { ContextReport } from '../../shared/context.ts'
 import { loadHistorySummary, saveHistorySummary } from './history-summary.ts'
 import { queryTerms, querySimilarity, QUERY_DUPLICATE_THRESHOLD } from './query-terms.ts'
 import {
-  applyEgressMode, createEgressContext, inspectQuery, inspectUrl, noteSeenUrl, noteTaint, noteUserText,
+  EGRESS_REFUSED_MSG, applyEgressMode, createEgressContext, inspectQuery, inspectUrl, noteSeenUrl, noteTaint, noteUserText,
 } from './egress-guard.ts'
 import { languageModel, outputCap, researchMaxTokens, CHARS_PER_TOKEN, tokensToChars, type ModelTarget } from './llm.ts'
+import { log } from './log.ts'
+import { config } from './config.ts'
 
 
 export const SYSTEM_PROMPTS = {
@@ -69,7 +71,7 @@ export const maxStepsFor = (focusMode: 'balanced' | 'thorough') => MODE_CONFIG[f
 // Fraction of the total input budget reserved for agentic tool (web_search/fetch_url) results,
 // held back from history trimming so a long conversation can't leave the tools starved of room,
 // however much history exists.
-const TOOL_BUDGET_RESERVE_FRACTION = parseFloat(process.env.TOOL_BUDGET_RESERVE_FRACTION ?? '0.3')
+const TOOL_BUDGET_RESERVE_FRACTION = config.toolBudgetReserveFraction
 // Fraction of the history sub-budget the small-model summary of dropped messages may itself
 // consume when history compression is enabled (comes out of that sub-budget, not additive).
 const COMPRESS_SUMMARY_FRACTION = 0.12
@@ -134,11 +136,6 @@ This space is locked: web_search searches only a trusted, self-hosted index, not
 The index is limited, so when its results do not cover the question, answer from the documents in this conversation and your own knowledge. Never emit a tool call in any syntax other than the tools you have; nothing would parse it, so it would be shown to the user as your answer.
 Do not ask the user to enable web access. If something cannot be answered from what you have, say so plainly in one line and answer what you can.`
 
-// Returned when the egress guard refused an outbound request, or the user declined it. Phrased so
-// the model reports the refusal and moves on rather than retrying the same request in a loop.
-const EGRESS_REFUSED_MSG = {
-  error: 'This request was not sent: it was refused as a possible attempt to send private content out of this system. Do NOT retry it or rephrase it. Continue with what you already have, and tell the user plainly that the request was blocked.',
-}
 
 export interface ResearchOptions {
   messages: Array<{ role: 'user' | 'assistant'; content: string }>
@@ -244,7 +241,7 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
     if (v.action === 'block') return false
     // No client attached (monitor runs) means nobody can answer, so refuse rather than wait.
     if (!requestApproval) {
-      console.warn(`  [egress] refused ${kind} with no user present: ${target.slice(0, 120)}`)
+      log.warn(`  [egress] refused ${kind} with no user present: ${target.slice(0, 120)}`)
       return false
     }
     return await requestApproval({ kind, target, reasons: v.reasons })
@@ -259,7 +256,7 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
   const reserveWritingStep = focusMode === 'balanced' && maxSteps > 1
   const isFinalStep = (stepNumber: number) => stepNumber >= maxSteps - 1
   const start = performance.now()
-  console.log(`  [chat] model=${model.model} focusMode=${focusMode} maxSteps=${maxSteps}`)
+  log.info(`  [chat] model=${model.model} focusMode=${focusMode} maxSteps=${maxSteps}`)
 
   let system = `Today's date is ${new Date().toISOString().split('T')[0]}.`
   if (memoryBlock) system += '\n\n' + memoryBlock
@@ -275,10 +272,10 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
   if (locked) system += trustedSearch ? LOCKED_SPACE_TRUSTED_SEARCH_INSTRUCTION : LOCKED_SPACE_INSTRUCTION
   // A limited budget is stated up front, so the model plans its searches instead of being cut off
   // mid-plan by SEARCH_LIMIT_MSG. Trusted (locked-space) search does not draw on it.
-  const searchLimited = !trustedSearch && !!searchBudget && Number.isFinite(searchBudget.queriesRemaining)
-  if (searchLimited) {
-    system += searchBudgetInstruction(searchBudget!.queriesRemaining)
-    console.log(`  [researcher] search budget: ${searchBudget!.queriesRemaining} quer${searchBudget!.queriesRemaining === 1 ? 'y' : 'ies'} left (stated in the prompt)`)
+  const limitedBudget = !trustedSearch && searchBudget && Number.isFinite(searchBudget.queriesRemaining) ? searchBudget : null
+  if (limitedBudget) {
+    system += searchBudgetInstruction(limitedBudget.queriesRemaining)
+    log.debug(`  [researcher] search budget: ${limitedBudget.queriesRemaining} quer${limitedBudget.queriesRemaining === 1 ? 'y' : 'ies'} left (stated in the prompt)`)
   }
 
   // Inject pre-executed search results as a fake tool exchange so the model
@@ -355,7 +352,7 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
   const usedChars = system.length + augmentedMessages.reduce((s, m) => s + JSON.stringify(m).length, 0)
   let toolBudgetRemaining = Math.max(0, contextCharBudget(ctxLimit) - usedChars)
   const initialToolBudget = toolBudgetRemaining
-  console.log(`  [researcher] tool budget: ${toolBudgetRemaining}c remaining (ctxLimit=${ctxLimit}tok, historyBudget=${historyBudgetTokens}tok, system+history=${usedChars}c)`)
+  log.debug(`  [researcher] tool budget: ${toolBudgetRemaining}c remaining (ctxLimit=${ctxLimit}tok, historyBudget=${historyBudgetTokens}tok, system+history=${usedChars}c)`)
 
   const webSearchTool = tool({
     description: `${trustedSearch ? 'Search a trusted, self-hosted index.' : 'Search the web.'} Provide up to ${focusMode === 'thorough' ? 3 : 2} queries covering different angles.`,
@@ -380,14 +377,14 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
         executedQueries.push(terms)
         fresh.push(q)
       }
-      if (skipped.length) console.log(`  [researcher] skipped ${skipped.length} duplicate quer${skipped.length === 1 ? 'y' : 'ies'}: ${skipped.map(q => JSON.stringify(q)).join(', ')}`)
+      if (skipped.length) log.debug(`  [researcher] skipped ${skipped.length} duplicate quer${skipped.length === 1 ? 'y' : 'ies'}: ${skipped.map(q => JSON.stringify(q)).join(', ')}`)
       if (!fresh.length) return DUPLICATE_QUERY_MSG
       // Screened per query rather than per call: one refused query must not suppress the others.
       const permitted: string[] = []
       for (const q of fresh) if (await permitEgress('search', q)) permitted.push(q)
       if (!permitted.length) return EGRESS_REFUSED_MSG
       const errs: EngineError[] = []
-      const allowed = searchLimited ? permitted.slice(0, searchBudget!.queriesRemaining) : permitted
+      const allowed = limitedBudget ? permitted.slice(0, limitedBudget.queriesRemaining) : permitted
       const results = trustedSearch
         ? await trustedSearchMulti(allowed, count, searchCategory)
         : await webSearchMulti(allowed, count, searchCategory, e => errs.push(...e), searchBudget)
@@ -398,7 +395,7 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
         // every further search will also be empty. Stop the model from spinning on them.
         if (!(await hasFallbackSearch()) || (searchBudget?.fallbackRemaining ?? 0) <= 0) {
           searchDead = true
-          console.log('  [researcher] search exhausted — instructing model to stop searching')
+          log.debug('  [researcher] search exhausted — instructing model to stop searching')
           return SEARCH_DEAD_MSG
         }
       }
@@ -410,7 +407,7 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
         if (!sourceIndexByUrl.has(r.url)) sourceIndexByUrl.set(r.url, r.index)
         noteSource(r.url, r.title)
       }
-      const output = searchLimited ? withSearchesLeft(indexed, searchBudget!.queriesRemaining, permitted.length - allowed.length) : indexed
+      const output = limitedBudget ? withSearchesLeft(indexed, limitedBudget.queriesRemaining, permitted.length - allowed.length) : indexed
       toolBudgetRemaining -= JSON.stringify(output).length
       return output
     },
@@ -482,7 +479,7 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
       description: 'Save a noteworthy fact, preference, decision, or research finding to the space memory for future conversations. A few sentences with enough context to stand on its own.',
       inputSchema: z.object({ fact: z.string().describe('The fact to remember') }),
       execute: async ({ fact }) => {
-        console.log(`  [memory] save_to_memory tool called: "${fact.slice(0, 80)}"`)
+        log.info(`  [memory] save_to_memory tool called: "${fact.slice(0, 80)}"`)
         // saveMemories, not saveMemory: a single fact still goes through conflict resolution, so
         // "I moved to SQLite" supersedes "I use Postgres" instead of sitting beside it.
         // Cap to the earliest few registered this turn — the pages the answer leaned on most.
@@ -511,7 +508,7 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
       description: 'Save a durable fact about the user that applies to every future conversation, not just this topic: how they want answers written, languages they work in, lasting constraints. Use sparingly.',
       inputSchema: z.object({ fact: z.string().describe('The durable fact about the user') }),
       execute: async ({ fact }) => {
-        console.log(`  [memory] save_user_fact tool called: "${fact.slice(0, 80)}"`)
+        log.info(`  [memory] save_user_fact tool called: "${fact.slice(0, 80)}"`)
         await saveUserMemory(userId, fact, 'tool')
         return 'Saved.'
       },
@@ -521,7 +518,7 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
   const fmt = (n: number | undefined) => (n != null && !isNaN(n)) ? String(n) : '?'
   return streamText({
     onError: ({ error }) => {
-      console.error('  [chat] streamText error:', error)
+      log.error('  [chat] streamText error:', error)
     },
     onStepFinish: (step) => {
       completedSteps++
@@ -535,11 +532,11 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
         const size = typeof output === 'string' ? output.length : JSON.stringify(output ?? '').length
         return `${c.toolName}(${size}c)`
       }).join(', ')
-      console.log(`  [chat] step ${completedSteps}: ${fmt(step.usage.inputTokens)}p + ${fmt(step.usage.outputTokens)}c tok, finish=${step.finishReason}${toolSummary ? ` tools=[${toolSummary}]` : ''} budget=${toolBudgetRemaining}c`)
+      log.info(`  [chat] step ${completedSteps}: ${fmt(step.usage.inputTokens)}p + ${fmt(step.usage.outputTokens)}c tok, finish=${step.finishReason}${toolSummary ? ` tools=[${toolSummary}]` : ''} budget=${toolBudgetRemaining}c`)
     },
     onFinish: async ({ usage }) => {
       const ms = (performance.now() - start).toFixed(0)
-      console.log(`  [chat] done — ${ms}ms  tokens: ${fmt(usage.inputTokens)}p + ${fmt(usage.outputTokens)}c`)
+      log.info(`  [chat] done — ${ms}ms  tokens: ${fmt(usage.inputTokens)}p + ${fmt(usage.outputTokens)}c`)
       // Reported again with what the tools read, so the meter's final picture includes the search.
       const toolChars = initialToolBudget - toolBudgetRemaining
       if (toolChars > 0) await onContext?.({ ...contextReport, searchChars: contextReport.searchChars + toolChars })
@@ -561,7 +558,7 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
     // FINAL_STEP_INSTRUCTION.
     prepareStep: ({ stepNumber }) => {
       if (reserveWritingStep && isFinalStep(stepNumber)) {
-        console.log(`  [chat] step ${stepNumber + 1}/${maxSteps}: tools withheld — final step is for the answer`)
+        log.info(`  [chat] step ${stepNumber + 1}/${maxSteps}: tools withheld — final step is for the answer`)
         return { activeTools: [], instructions: system + FINAL_STEP_INSTRUCTION }
       }
       return {}

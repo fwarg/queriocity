@@ -1,4 +1,5 @@
 import { sqlite, getAppSetting, setAppSetting } from '../db.ts'
+import { log } from '../log.ts'
 
 /** Links notes saved from answers before the chat of origin was recorded back to that chat, by
  *  matching the note's opening text against the user's own answers. */
@@ -45,7 +46,7 @@ export async function backfillNoteOrigins(): Promise<number> {
     }
   }
   await setAppSetting(DONE_FLAG, 'true')
-  if (linked) console.log(`  [notes] linked ${linked} older note(s) to the chat they were saved from`)
+  if (linked) log.info(`  [notes] linked ${linked} older note(s) to the chat they were saved from`)
   return linked
 }
 

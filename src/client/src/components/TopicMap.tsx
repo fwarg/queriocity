@@ -140,7 +140,7 @@ function TopicCard({ topic, onOpenResource, onReview, onShowInGraph, onChanged }
   const [error, setError] = useState('')
   const [showAll, setShowAll] = useState(false)
   // The suggestion fills the field once it arrives, unless the user has typed already.
-  useEffect(() => { if (topic.tag) setTag(prev => prev || topic.tag!) }, [topic.tag])
+  useEffect(() => { const suggested = topic.tag; if (suggested) setTag(prev => prev || suggested) }, [topic.tag])
 
   const ids = topic.members.map(m => m.id)
   const title = (id: string) => topic.members.find(m => m.id === id)?.title ?? id

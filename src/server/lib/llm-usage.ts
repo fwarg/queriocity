@@ -8,6 +8,7 @@ import { monthKey } from './search/usage.ts'
 import type { TokenUsage } from './llm.ts'
 import { lookupGeneration } from './llm-metering.ts'
 import type { CloudModel, CloudProvider, LlmAccess, UsageRow } from '../../shared/llm-catalogue.ts'
+import { log } from './log.ts'
 
 /** Cost of one call from the catalogue's per-million prices. */
 export const costOf = (u: TokenUsage, model: Pick<CloudModel, 'priceIn' | 'priceOut'>): number =>
@@ -54,10 +55,10 @@ export async function reconcileGeneration(
     // Counted in the month of the call, even if the lookup lands after midnight on the 1st.
     recordLlmUsage(userId, providerId, correction, stats.totalCost - estimatedCost, month, 0)
     onCorrection?.(stats.totalCost - estimatedCost)
-    console.log(`  [llm] ${generationId}: stopped call cost ${stats.totalCost} (estimated ${estimatedCost.toPrecision(3)})`)
+    log.info(`  [llm] ${generationId}: stopped call cost ${stats.totalCost} (estimated ${estimatedCost.toPrecision(3)})`)
     return true
   }
-  console.warn(`  [llm] ${generationId}: no cost reported after ${delays.length} lookups — the estimate stands`)
+  log.warn(`  [llm] ${generationId}: no cost reported after ${delays.length} lookups — the estimate stands`)
   return false
 }
 
@@ -136,7 +137,7 @@ export const meteredUsage = (
   // generation id, in USD — that is looked up in the background.
   if (u.estimated && u.generationId && endpoint && provider.currency === 'USD') {
     reconcileGeneration({ userId, providerId: model.providerId, endpoint, generationId: u.generationId, estimate: u, estimatedCost: cost, onCorrection })
-      .catch(e => console.error('  [llm] generation lookup failed:', e))
+      .catch(e => log.error('  [llm] generation lookup failed:', e))
   }
 }
 

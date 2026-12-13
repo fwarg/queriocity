@@ -10,6 +10,7 @@ import { nullStream } from './researcher-stream.ts'
 import { EMPTY_ANSWER_MESSAGE } from './answer.ts'
 import { runTurn, createSink, type TurnContext } from './turn/index.ts'
 import { defaultAnswerModel } from './cloud-models.ts'
+import { log } from './log.ts'
 
 /** Flash is not offered: it never searches, so a fixed prompt on a schedule would repeat itself. */
 export const MONITOR_MODES = ['balanced', 'thorough'] as const
@@ -67,7 +68,7 @@ export async function executeChatAndSave({
   // Nothing survived. Save the failure rather than an empty assistant message, which reads in the
   // monitor UI as a run that succeeded and found nothing to say.
   if (!fullContent.trim()) {
-    console.error('  [monitor-executor] empty answer after fallback — saving failure notice')
+    log.error('  [monitor-executor] empty answer after fallback — saving failure notice')
     fullContent = EMPTY_ANSWER_MESSAGE
   }
 
@@ -82,7 +83,7 @@ export async function executeChatAndSave({
   await db.update(chatSessions).set({ updatedAt: savedAt }).where(eq(chatSessions.id, sessionId))
 
   if (spaceId && fullContent) {
-    extractMemoriesPostHoc(spaceId, sessionId, promptText, fullContent, toMemorySources(result.sources)).catch(e => console.error('[monitor-memory]', e))
-    indexContents(sessionId, [promptText, fullContent]).catch(e => console.error('[monitor-index]', e))
+    extractMemoriesPostHoc(spaceId, sessionId, promptText, fullContent, toMemorySources(result.sources)).catch(e => log.error('[monitor-memory]', e))
+    indexContents(sessionId, [promptText, fullContent]).catch(e => log.error('[monitor-index]', e))
   }
 }

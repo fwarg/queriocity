@@ -7,6 +7,7 @@ import { linkCounts, userEdges } from './graph.ts'
 import { listTags, tagsByResource } from './tags.ts'
 import { normaliseTag, tagAncestry } from '../../../shared/tags.ts'
 import { centroid, clusterBySimilarity, nearestPairs, similarityMatrix } from './topic-cluster.ts'
+import { log } from '../log.ts'
 
 /** The topic map: a user's notes (optionally all resources) grouped by content, with what each group
  *  says about how organised it is. Nothing is stored but the names, so topics follow the library as
@@ -210,7 +211,7 @@ export async function nameTopic(userId: string, ids: string[]): Promise<{ key: s
     if (!name) throw new Error('no name in reply')
     named = { name: name.replace(/^["']|["']$/g, ''), tag }
   } catch (e) {
-    console.warn(`  [topics] naming failed, using a fallback: ${e instanceof Error ? e.message : e}`)
+    log.warn(`  [topics] naming failed, using a fallback: ${e instanceof Error ? e.message : e}`)
     return { key, name: rows[0].title, tag: null }
   }
   sqlite.run('INSERT OR REPLACE INTO topic_names (user_id, key, name, tag) VALUES (?, ?, ?, ?)', [userId, key, named.name, named.tag])

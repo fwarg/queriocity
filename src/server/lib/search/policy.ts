@@ -9,6 +9,8 @@
 
 import { z } from 'zod'
 import { getAppSetting, setAppSetting } from '../db.ts'
+import { log } from '../log.ts'
+import { envInt, envFlag } from '../config.ts'
 
 export const POLICY_SETTING = 'search_policy'
 
@@ -63,10 +65,6 @@ export const storedPolicySchema = searchPolicySchema.partial().extend({
 })
 type StoredPolicy = z.infer<typeof storedPolicySchema>
 
-const intEnv = (name: string, fallback: number) => {
-  const n = parseInt(process.env[name] ?? '', 10)
-  return Number.isNaN(n) ? fallback : n
-}
 
 const PROVIDER_DEFAULTS: ProviderPolicy = {
   enabled: true, role: 'primary', weight: 1, minSlots: 0, trustedForLocked: false, monthlyQuota: 0,
@@ -79,8 +77,8 @@ export function envPolicy(): SearchPolicy {
   return {
     fusion: 'legacy',
     rrfK: 60,
-    fallbackBudgetPerRequest: intEnv('SEARCH_API_MAX_PER_REQUEST', 3),
-    fallbackMinResults: intEnv('SEARCH_API_MIN_RESULTS', 3),
+    fallbackBudgetPerRequest: envInt('SEARCH_API_MAX_PER_REQUEST', 3),
+    fallbackMinResults: envInt('SEARCH_API_MIN_RESULTS', 3),
     fallbackWhenNoMajorEngine: true,
     maxQueries: { balanced: 0, thorough: 0, image: 0, monitor: 0 },
     providers: {
@@ -92,8 +90,8 @@ export function envPolicy(): SearchPolicy {
         defaultEngineWeight: majors.length ? 0.5 : 1,
       },
       spejaren: {
-        ...PROVIDER_DEFAULTS, role: 'supplement', minSlots: intEnv('SPEJAREN_COUNT', 4),
-        trustedForLocked: process.env.SPEJAREN_TRUSTED?.trim().toLowerCase() === 'true',
+        ...PROVIDER_DEFAULTS, role: 'supplement', minSlots: envInt('SPEJAREN_COUNT', 4),
+        trustedForLocked: envFlag('SPEJAREN_TRUSTED'),
       },
       mojeek: { ...PROVIDER_DEFAULTS, role: 'fallback' },
     },
@@ -119,7 +117,7 @@ export async function loadSearchPolicy(): Promise<SearchPolicy> {
   upgradeStored(json)
   const parsed = storedPolicySchema.safeParse(json)
   if (!parsed.success) {
-    console.warn(`  [search] stored ${POLICY_SETTING} is invalid — using env defaults`)
+    log.warn(`  [search] stored ${POLICY_SETTING} is invalid — using env defaults`)
     return base
   }
   return mergePolicy(base, parsed.data)

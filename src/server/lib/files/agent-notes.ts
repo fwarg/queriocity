@@ -49,7 +49,7 @@ export async function saveAgentNote(userId: string, input: AgentNoteInput): Prom
   if (draft && isOwnDraft(draft)) {
     recordRevision(draft.id, draft.title, draft.body ?? '', input.model)
     const kept = draft === existing ? title : draft.title
-    await saveNote(userId, { id: draft.id, title: kept, body: draft === existing ? body : withSeeAlso(body, existing!.title) })
+    await saveNote(userId, { id: draft.id, title: kept, body: draft === existing || !existing ? body : withSeeAlso(body, existing.title) })
     markConfidential(draft.id, input.confidential)
     recordDocuments(draft.id, cited, input.documentIds)
     return { kind: 'updated', id: draft.id, title: kept }

@@ -4,7 +4,7 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
-import { ExternalLink, FileText, Volume2, VolumeX, NotebookPen, Trash2, Scissors } from 'lucide-react'
+import { ExternalLink, FileText, Volume2, VolumeX, NotebookPen, Trash2, Scissors, Copy, Check } from 'lucide-react'
 import type { Message, Source, FileSource } from '../lib/api.ts'
 import { splitGroupedCitations } from '@shared/citations.ts'
 import { blockMdComponents, ImageBlock, ImageCaptionContext } from './markdown.tsx'
@@ -14,7 +14,9 @@ import { SplitNotesDialog } from './SplitNotesDialog.tsx'
 /** Answers shorter than this are one idea already; splitting is offered only above it. */
 const SPLIT_MIN_CHARS = 1500
 import { useT } from '../lib/i18n.tsx'
+import { useConfirm } from './confirm.tsx'
 import { NoteEditor } from './NoteEditor.tsx'
+import { useFeedback, FeedbackButtons, FeedbackDetails } from './FeedbackControls.tsx'
 import { answerAsNoteBody } from '../lib/note-from-answer.ts'
 import type { ContextReport } from '@shared/context.ts'
 import type { AnswerModel } from '@shared/llm-catalogue.ts'
@@ -22,6 +24,22 @@ import { describeAnswerModel, answerModelBadge } from '../lib/answer-model.ts'
 import { ContextDivider, PinButton } from './ContextIndicators.tsx'
 
 export { ImageCaptionContext }
+
+/** Copies the answer as markdown with its sources; hidden where the clipboard API is missing (plain http). */
+function CopyButton({ text }: { text: () => string }) {
+  const t = useT()
+  const [copied, setCopied] = useState(false)
+  if (!navigator.clipboard) return null
+  const copy = () => navigator.clipboard.writeText(text()).then(() => {
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1500)
+  }).catch(() => {})
+  return (
+    <button onClick={copy} className="p-0.5 rounded text-gray-600 hover:text-gray-400 transition-colors" title={t(copied ? 'message.copied' : 'message.copy')}>
+      {copied ? <Check size={13} /> : <Copy size={13} />}
+    </button>
+  )
+}
 
 function stripForSpeech(content: string): string {
   return content
@@ -65,6 +83,8 @@ interface Props {
   /** The title offered for a note saved from the answer to *Create recipe*'s style prompt, e.g.
    *  "Style: Annual reports"; other answers offer their question. */
   styleNoteTitle?: string
+  /** The user opted in to answer feedback: stored answers get 👍/👎. */
+  feedbackEnabled?: boolean
 }
 
 /** Normalize SVG blocks: unwrap any existing ```svg fences, then rewrap consistently. */
@@ -115,16 +135,17 @@ function makeMdComponents(highlighted: string | null, onCitationClick: (key: str
             target="_blank"
             rel="noopener noreferrer"
             className={`text-xs align-super leading-none ${isHighlighted ? 'text-yellow-400 font-bold' : 'text-blue-400 hover:text-blue-300'}`}
-            onClick={e => { e.preventDefault(); onCitationClick(token) }}
+            // A plain click highlights the source in the list; Ctrl/Cmd/Shift-click opens it, as on any link.
+            onClick={e => { if (e.ctrlKey || e.metaKey || e.shiftKey) return; e.preventDefault(); onCitationClick(token) }}
           >
             {children}
           </a>
           {(source || fileSource) && (
             <span
               role="tooltip"
-              className="pointer-events-none invisible group-hover:visible opacity-0 group-hover:opacity-100 transition-opacity absolute left-0 bottom-full z-30 mb-1 w-72 max-w-[80vw] rounded border border-gray-700 bg-gray-900 p-2 text-left shadow-xl"
+              className="pointer-events-none invisible group-hover:visible group-focus-within:visible opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity absolute left-0 bottom-full z-30 mb-1 w-72 max-w-[80vw] rounded border border-gray-700 bg-gray-900 p-2 text-left shadow-xl"
             >
-              <span className="block text-xs font-medium text-gray-100 line-clamp-2">{source ? (source.title || source.url) : fileSource!.title}</span>
+              <span className="block text-xs font-medium text-gray-100 line-clamp-2">{source ? (source.title || source.url) : fileSource?.title}</span>
               {source && <span className="mt-0.5 block truncate text-[10px] text-gray-500">{hostnameOf(source.url)}</span>}
               {source?.content && (
                 <span className="mt-1 block text-[11px] leading-snug text-gray-400 line-clamp-4">{source.content}</span>
@@ -279,8 +300,9 @@ function HighlightedText({ text, query }: { text: string; query: string }) {
   )}</>
 }
 
-function MessageItem({ msg, isFirst, defaultCollapsed, isMatch, isActive, searchQuery, noteTitle, onOpenResource, sessionId, onTogglePin, onDeleteTurn, onNotesChanged, keptInFull }: { msg: Message; isFirst?: boolean; defaultCollapsed?: boolean; isMatch?: boolean; isActive?: boolean; searchQuery?: string; noteTitle?: string; onOpenResource?: (id: string) => void; sessionId?: string; onTogglePin?: () => void; onDeleteTurn?: () => void; onNotesChanged?: () => void; keptInFull?: boolean }) {
+function MessageItem({ msg, isFirst, defaultCollapsed, isMatch, isActive, searchQuery, noteTitle, onOpenResource, sessionId, onTogglePin, onDeleteTurn, onNotesChanged, keptInFull, feedbackEnabled }: { msg: Message; isFirst?: boolean; defaultCollapsed?: boolean; isMatch?: boolean; isActive?: boolean; searchQuery?: string; noteTitle?: string; onOpenResource?: (id: string) => void; sessionId?: string; onTogglePin?: () => void; onDeleteTurn?: () => void; onNotesChanged?: () => void; keptInFull?: boolean; feedbackEnabled?: boolean }) {
   const t = useT()
+  const confirm = useConfirm()
   const [highlighted, setHighlighted] = useState<string | null>(null)
   const [collapsed, setCollapsed] = useState(!!defaultCollapsed)
   const [speaking, setSpeaking] = useState(false)
@@ -292,6 +314,9 @@ function MessageItem({ msg, isFirst, defaultCollapsed, isMatch, isActive, search
   const savedNotes = [...(msg.savedNotes ?? []), ...savedHere]
   const toggleSource = useCallback((key: string) => setHighlighted(v => v === key ? null : key), [])
   const mdComponents = makeMdComponents(highlighted, toggleSource, msg.sources, msg.fileSources)
+  const feedback = useFeedback(sessionId, msg.id, msg.feedback)
+  // Only a stored answer can be rated: the rating is kept against its id.
+  const canRate = feedbackEnabled && msg.role === 'assistant' && !!msg.id && !!sessionId
 
   function handleSpeak() {
     if (speaking) {
@@ -370,7 +395,9 @@ function MessageItem({ msg, isFirst, defaultCollapsed, isMatch, isActive, search
                   </span>
                 )}
                 {noteSaved && <span className="text-[11px] text-green-400">{t('note.savedFromAnswer')}</span>}
+                {canRate && <FeedbackButtons state={feedback} />}
                 {onTogglePin && <PinButton pinned={msg.pinned} keptInFull={keptInFull} onToggle={onTogglePin} />}
+                <CopyButton text={() => answerAsNoteBody(msg, t('note.sources'))} />
                 <button
                   onClick={() => setSavingNote(true)}
                   className="p-0.5 rounded text-gray-600 hover:text-amber-400 transition-colors"
@@ -398,6 +425,7 @@ function MessageItem({ msg, isFirst, defaultCollapsed, isMatch, isActive, search
                 )}
               </div>
             )}
+            {canRate && <FeedbackDetails state={feedback} />}
             {splitting && (
               <SplitNotesDialog
                 title={noteTitle ?? ''}
@@ -433,7 +461,7 @@ function MessageItem({ msg, isFirst, defaultCollapsed, isMatch, isActive, search
               <div className="flex justify-end gap-3 mt-1 whitespace-normal">
                 {onDeleteTurn && (
                   <button
-                    onClick={() => { if (window.confirm(t('message.deleteTurnConfirm'))) onDeleteTurn() }}
+                    onClick={async () => { if (await confirm({ message: t('message.deleteTurnConfirm'), confirmLabel: t('common.delete'), danger: true })) onDeleteTurn() }}
                     title={t('message.deleteTurn')}
                     aria-label={t('message.deleteTurn')}
                     className="p-1 -m-0.5 rounded text-blue-300 hover:text-gray-50 opacity-60 hover:opacity-100 transition-colors"
@@ -472,7 +500,7 @@ function noteTitleFor(messages: Message[], index: number): string | undefined {
 const unpinnedIn = (messages: Message[], from: number, to: number) =>
   messages.slice(from, to).filter(m => !m.pinned).length
 
-export const MessageList = memo(function MessageList({ messages, streaming, streamingThinking, collapseFirstQuestion, searchQuery, searchMatchIndices, searchActiveIndex, onOpenResource, sessionId, context, onTogglePin, onDeleteTurn, focusMessageId, onNotesChanged, styleNoteTitle }: Props) {
+export const MessageList = memo(function MessageList({ messages, streaming, streamingThinking, collapseFirstQuestion, searchQuery, searchMatchIndices, searchActiveIndex, onOpenResource, sessionId, context, onTogglePin, onDeleteTurn, focusMessageId, onNotesChanged, styleNoteTitle, feedbackEnabled }: Props) {
   const t = useT()
   const stylePrompt = t('collection.stylePrompt')
   const msgRefs = useRef<Map<number, HTMLDivElement>>(new Map())
@@ -524,6 +552,7 @@ export const MessageList = memo(function MessageList({ messages, streaming, stre
             onDeleteTurn={onDeleteTurn ? () => onDeleteTurn(i) : undefined}
             onNotesChanged={onNotesChanged}
             keptInFull={!!context && i < context.cut}
+            feedbackEnabled={feedbackEnabled}
           />
         </div>
       ))}

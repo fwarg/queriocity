@@ -8,6 +8,7 @@ import { rerank, rerankEnabled } from '../reranker.ts'
 import { ragTopK, ragMinRelevance, ragMinSimilarity } from '../rag-settings.ts'
 import { asDocumentReferences } from '../../../shared/citations.ts'
 import { getSpaceMemories, backfillMemoryEmbeddings, nearestMemoryIds } from './store.ts'
+import { log } from '../log.ts'
 
 export interface HistoryHit {
   session: string
@@ -30,7 +31,7 @@ export async function searchSpaceHistory(
   try {
     embedding = await embedText(query, 'query')
   } catch (e) {
-    console.error('  [memory] history search embed failed:', e)
+    log.error('  [memory] history search embed failed:', e)
     return []
   }
   try {
@@ -52,7 +53,7 @@ export async function searchSpaceHistory(
       ORDER BY cc.distance
     `).all(JSON.stringify(embedding), topK, spaceId, excludeSessionId ?? null) as
       Array<{ content: string; title: string; updated_at: number }>
-    console.log(`  [memory] search_space_history "${query.slice(0, 60)}" → ${rows.length} hits`)
+    log.info(`  [memory] search_space_history "${query.slice(0, 60)}" → ${rows.length} hits`)
     return rows.map(r => ({
       session: r.title,
       // Drizzle's `mode: 'timestamp'` stores seconds, and this is raw SQL, so scale to ms.
@@ -60,7 +61,7 @@ export async function searchSpaceHistory(
       content: r.content,
     }))
   } catch (e) {
-    console.error('  [memory] history search failed:', e)
+    log.error('  [memory] history search failed:', e)
     return []
   }
 }
@@ -80,7 +81,7 @@ export async function rankMemoriesByRelevance<T extends { id: string; content: s
     if (!ids.length) return null
     ordered = ids.map(id => byId.get(id)).filter((m): m is T => m != null)
   } catch (e) {
-    console.error('  [memory] memory ranking failed:', e)
+    log.error('  [memory] memory ranking failed:', e)
     return null
   }
 
@@ -153,7 +154,7 @@ export async function buildMemoryBlock(
     try {
       embedding = await embedText(query, 'query')
     } catch (e) {
-      console.error('  [memory] RAG embed failed:', e)
+      log.error('  [memory] RAG embed failed:', e)
     }
   }
 
@@ -171,7 +172,7 @@ export async function buildMemoryBlock(
 
   const { chosen, droppedGuaranteed } = selectMemories(guaranteed, ranked, tokenBudget - headerTokens)
   if (droppedGuaranteed > 0) {
-    console.warn(`  [memory] ${droppedGuaranteed} pinned/always-keep memories did not fit the ${tokenBudget}-token budget`)
+    log.warn(`  [memory] ${droppedGuaranteed} pinned/always-keep memories did not fit the ${tokenBudget}-token budget`)
   }
   if (!chosen.length) return { block: '', fileSources: [] }
 
@@ -207,7 +208,7 @@ export async function buildMemoryBlock(
           ORDER BY cc.distance
         `).all(JSON.stringify(embedding), JSON.stringify(embedding), topK, spaceId) as Array<{ chunk_id: string; content: string; similarity: number }>
       } catch (e) {
-        console.error('  [memory] chat RAG search failed:', e)
+        log.error('  [memory] chat RAG search failed:', e)
       }
 
       let fileRows: ChunkResult[] = []
@@ -215,21 +216,23 @@ export async function buildMemoryBlock(
         try {
           fileRows = await searchSpaceFiles(spaceId, query, embedding, topK, true, includeFileIds, undefined, includeConfidential)
         } catch (e) {
-          console.error('  [memory] space file RAG failed:', e)
+          log.error('  [memory] space file RAG failed:', e)
         }
       }
 
       const labelFileChunk = (fileId: string, filename: string, content: string): string => {
-        if (!citedFiles.has(fileId)) {
-          citedFiles.set(fileId, { filename, label: `F${++fileCounter}` })
+        let cited = citedFiles.get(fileId)
+        if (!cited) {
+          cited = { filename, label: `F${++fileCounter}` }
+          citedFiles.set(fileId, cited)
         }
-        const { label } = citedFiles.get(fileId)!
+        const { label } = cited
         return `[${label}] ${asDocumentReferences(content)}`
       }
 
       if (rerankEnabled() && (chatRows.length + fileRows.length) > 0) {
         // Joint rerank: cross-encoder scores let chat and file chunks compete fairly
-        console.log(`  [rag:rerank] joint reranking ${chatRows.length} chat + ${fileRows.length} file candidates`)
+        log.info(`  [rag:rerank] joint reranking ${chatRows.length} chat + ${fileRows.length} file candidates`)
         const combined = [
           ...chatRows.map(r => ({ content: r.content, source: 'chat' as const, fileId: '', filename: '' })),
           ...fileRows.map(r => ({ content: r.content, source: 'file' as const, fileId: r.fileId, filename: r.filename })),
@@ -244,10 +247,10 @@ export async function buildMemoryBlock(
           ragRemaining -= cost
           if (item.source === 'chat') {
             chatLines.push(item.content)
-            console.log(`    [rag:chat] ${item.content.length} chars: ${JSON.stringify(item.content.slice(0, 60))}`)
+            log.info(`    [rag:chat] ${item.content.length} chars: ${JSON.stringify(item.content.slice(0, 60))}`)
           } else {
             fileLines.push(labelFileChunk(item.fileId, item.filename, item.content))
-            console.log(`    [rag:file] ${item.content.length} chars: ${JSON.stringify(item.content.slice(0, 60))}`)
+            log.info(`    [rag:file] ${item.content.length} chars: ${JSON.stringify(item.content.slice(0, 60))}`)
           }
           ragInjected++
           if (ragRemaining <= 0) break
@@ -270,7 +273,7 @@ export async function buildMemoryBlock(
           chatRemaining -= cost
           chatLines.push(row.content)
           ragInjected++
-          console.log(`    [rag:chat] ${row.content.length} chars: ${JSON.stringify(row.content.slice(0, 60))}`)
+          log.info(`    [rag:chat] ${row.content.length} chars: ${JSON.stringify(row.content.slice(0, 60))}`)
         }
         if (chatLines.length) block += '\n\n## Relevant past conversations\n' + chatLines.map(l => `> ${l}`).join('\n\n')
 
@@ -282,7 +285,7 @@ export async function buildMemoryBlock(
             fileRemaining -= cost
             fileLines.push(labelFileChunk(chunk.fileId, chunk.filename, chunk.content))
             ragInjected++
-            console.log(`    [rag:file] ${chunk.content.length} chars: ${JSON.stringify(chunk.content.slice(0, 60))}`)
+            log.info(`    [rag:file] ${chunk.content.length} chars: ${JSON.stringify(chunk.content.slice(0, 60))}`)
           }
           if (fileLines.length) block += '\n\n## Relevant document excerpts\n' + fileLines.map(l => `> ${l}`).join('\n\n')
         }
@@ -295,7 +298,7 @@ export async function buildMemoryBlock(
   if (fileSources.length > 0) {
     block += '\n\nWhen your answer draws on document excerpts above, cite them inline using their label (e.g. [F1]). This is separate from any [N] web-source citations you are also instructed to use elsewhere — use both where appropriate, and do not invent any other citation format.'
   }
-  console.log(`  [memory] injecting ${lines.length}/${allMemories.length} memories (${ranked === rest ? 'by recency' : 'by relevance'}) + ${ragInjected} RAG + ${fileSources.length} file sources (~${estimateTokens(block)} tokens) for space ${spaceId.slice(0, 8)}`)
+  log.info(`  [memory] injecting ${lines.length}/${allMemories.length} memories (${ranked === rest ? 'by recency' : 'by relevance'}) + ${ragInjected} RAG + ${fileSources.length} file sources (~${estimateTokens(block)} tokens) for space ${spaceId.slice(0, 8)}`)
   return { block, fileSources }
 }
 

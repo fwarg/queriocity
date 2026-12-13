@@ -2,6 +2,7 @@ import type { TextStreamPart, ToolSet } from 'ai'
 import { ThinkExtractor } from '../think-extractor.ts'
 import { CitationNormalizer } from '../citation-normalizer.ts'
 import type { TurnSink } from './context.ts'
+import { log } from '../log.ts'
 
 /** Streams answer text to the client — think markup split off, citations normalised — and keeps the total. */
 export class AnswerStream {
@@ -50,7 +51,7 @@ export class AnswerStream {
     for await (const part of stream) {
       if (part.type === 'text-delta') await this.raw(part.text)
       else if (part.type === 'reasoning-delta' && reasoning) await this.thinking(part.text)
-      else if (part.type === 'error') console.error('  [answer] stream error:', part.error)
+      else if (part.type === 'error') log.error('  [answer] stream error:', part.error)
     }
     await this.end()
     return this.content

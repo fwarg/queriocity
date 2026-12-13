@@ -1,25 +1,5 @@
 import { describe, test, expect } from 'bun:test'
-import { stepCount, randomSeed, resolveSteps, imageFilePath, IMAGE_STEPS, imageStorageDir } from './image-store.ts'
-
-// These values are forwarded to the diffusion server, so a bad env var must not become a remote
-// error that reads as "the image server is broken".
-describe('stepCount', () => {
-  test('takes a valid count', () => {
-    expect(stepCount('8', 15)).toBe(8)
-  })
-
-  test('falls back when unset, empty or not a number', () => {
-    expect(stepCount(undefined, 15)).toBe(15)
-    expect(stepCount('', 15)).toBe(15)
-    expect(stepCount('lots', 15)).toBe(15)
-  })
-
-  // A model finishing in zero steps is not a meaningful request, and some servers hang on it.
-  test('falls back on zero and negatives', () => {
-    expect(stepCount('0', 15)).toBe(15)
-    expect(stepCount('-4', 15)).toBe(15)
-  })
-})
+import { randomSeed, resolveSteps, imageFilePath, IMAGE_STEPS, imageStorageDir } from './image-store.ts'
 
 test('IMAGE_STEPS defaults ascend across the quality tiers', () => {
   expect(IMAGE_STEPS.draft).toBeLessThan(IMAGE_STEPS.balanced)

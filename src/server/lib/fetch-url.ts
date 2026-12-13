@@ -5,8 +5,10 @@ import { generateText } from 'ai'
 import { getSmallModel, SMALL_MODEL_INPUT_CHARS, CHARS_PER_TOKEN } from './llm.ts'
 import { assertFetchableUrl, BlockedUrlError } from './url-guard.ts'
 import { fetchIndexedDocument } from './search/index.ts'
+import { log } from './log.ts'
+import { config } from './config.ts'
 
-const MAX_CHARS = parseInt(process.env.FETCH_MAX_CHARS ?? '100000')
+const MAX_CHARS = config.fetchMaxChars
 // Shorter text counts as no page: the static fetch falls back to Playwright, pagination stops, and
 // a search provider's indexed copy is passed over for a live fetch.
 const MIN_PAGE_CHARS = 300
@@ -16,8 +18,8 @@ const MAX_BODY_BYTES = MAX_CHARS * 5
 const MAX_REDIRECTS = 5
 // Applies per attempt (static, then Playwright), so an unreachable site costs at most roughly
 // double this before the model is told the fetch failed.
-const FETCH_TIMEOUT_MS = parseInt(process.env.FETCH_TIMEOUT_MS ?? '10000', 10)
-const PROXY_URL = process.env.FETCH_PROXY_URL
+const FETCH_TIMEOUT_MS = config.fetchTimeoutMs
+const PROXY_URL = config.fetchProxyUrl
 const proxyAgent = PROXY_URL ? new ProxyAgent(PROXY_URL) : undefined
 const CACHE_TTL_MS = 5 * 60 * 1000
 /** A fetched page's text, or why there is none. `error` is worded for the model, which is handed it
@@ -32,7 +34,7 @@ const failed = (url: string, reason: unknown): FetchedPage =>
 const fetchCache = new Map<string, { result: FetchedPage; ts: number }>()
 // Entries hold whole page bodies, so this is a memory bound, not just hygiene.
 const FETCH_CACHE_MAX_ENTRIES = 200
-const DEFAULT_MAX_PAGES = parseInt(process.env.FETCH_MAX_PAGES ?? '8')
+const DEFAULT_MAX_PAGES = config.fetchMaxPages
 
 function stripHtml(html: string): string {
   return html
@@ -113,7 +115,7 @@ async function getBrowser(): Promise<Browser> {
     headless: true,
     args: ['--disable-blink-features=AutomationControlled'],
   })
-  console.log('  [fetch-url] launched shared chromium')
+  log.debug('  [fetch-url] launched shared chromium')
   return sharedBrowser
 }
 
@@ -124,10 +126,27 @@ function scheduleBrowserClose(): void {
     const browser = sharedBrowser
     sharedBrowser = null
     browser.close()
-      .then(() => console.log('  [fetch-url] closed idle chromium'))
+      .then(() => log.debug('  [fetch-url] closed idle chromium'))
       .catch(() => {})
   }, BROWSER_IDLE_MS)
   browserIdleTimer.unref?.()
+}
+
+/** Resource types a text extraction never needs; dropped unchecked, which also removes the usual
+ *  beacon channel (an image URL carrying data). */
+const SKIPPED_RESOURCE_TYPES = new Set(['image', 'media', 'font'])
+
+/** What to do with one request from a Playwright page: `allow`, `skip` (not needed), or why it is blocked. */
+export async function requestVerdict(url: string, resourceType: string): Promise<'allow' | 'skip' | string> {
+  if (SKIPPED_RESOURCE_TYPES.has(resourceType)) return 'skip'
+  // Inline content: nothing leaves the browser.
+  if (/^(data|blob):/i.test(url)) return 'allow'
+  try {
+    await assertFetchableUrl(url)
+    return 'allow'
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e)
+  }
 }
 
 async function fetchWithPlaywright(url: string): Promise<string> {
@@ -138,22 +157,23 @@ async function fetchWithPlaywright(url: string): Promise<string> {
     const ctxOptions = {
       userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
       viewport: { width: 1280, height: 800 },
+      // A service worker's requests bypass ctx.route below, so the page may not register one.
+      serviceWorkers: 'block' as const,
       ...(PROXY_URL ? { proxy: { server: PROXY_URL } } : {}),
     }
     ctx = await browser.newContext(ctxOptions)
     await ctx.addInitScript(() => { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }) })
-    // Playwright follows redirects internally, so guard each navigation rather than only the
-    // entry URL. Subresources are left alone — their bodies never reach the caller.
+    // Every request the page makes is checked, not only navigations: Playwright follows redirects
+    // internally, and the page's own scripts could otherwise reach the LAN or carry text out.
     await ctx.route('**/*', async (route) => {
-      if (!route.request().isNavigationRequest()) return route.continue()
-      try {
-        await assertFetchableUrl(route.request().url())
-        await route.continue()
-      } catch {
-        console.warn(`  [fetch-url] blocked playwright navigation to ${route.request().url()}`)
-        await route.abort('blockedbyclient')
-      }
+      const request = route.request()
+      const verdict = await requestVerdict(request.url(), request.resourceType())
+      if (verdict === 'allow') return route.continue()
+      if (verdict !== 'skip') log.warn(`  [fetch-url] blocked playwright ${request.resourceType()} to ${request.url().slice(0, 200)}: ${verdict}`)
+      await route.abort('blockedbyclient')
     })
+    // Not routed by ctx.route, and never needed to read a page's text.
+    await ctx.routeWebSocket(/.*/, ws => ws.close())
     const page = await ctx.newPage()
     await page.goto(url, { waitUntil: 'networkidle', timeout: FETCH_TIMEOUT_MS })
     const text = await page.evaluate(() => document.body.innerText)
@@ -205,13 +225,13 @@ export async function fetchUrl(url: string): Promise<FetchedPage> {
   try {
     await assertFetchableUrl(url)
   } catch (err) {
-    console.warn(`  [fetch-url] blocked ${url} — ${err instanceof Error ? err.message : String(err)}`)
+    log.warn(`  [fetch-url] blocked ${url} — ${err instanceof Error ? err.message : String(err)}`)
     return failed(url, err)
   }
 
   const cached = fetchCache.get(url)
   if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
-    console.log(`  [fetch-url] cache hit: ${url}`)
+    log.debug(`  [fetch-url] cache hit: ${url}`)
     return cached.result
   }
   const start = performance.now()
@@ -231,10 +251,10 @@ export async function fetchUrl(url: string): Promise<FetchedPage> {
       const segments = await YoutubeTranscript.fetchTranscript(videoId)
       const text = segments.map(s => s.text).join(' ').replace(/\s+/g, ' ').trim()
       const result = text.slice(0, MAX_CHARS)
-      console.log(`  [fetch-url] youtube transcript ${videoId} — ${result.length}${text.length > MAX_CHARS ? ` chars (truncated from ${text.length})` : ' chars'} in ${(performance.now() - start).toFixed(0)}ms`)
+      log.debug(`  [fetch-url] youtube transcript ${videoId} — ${result.length}${text.length > MAX_CHARS ? ` chars (truncated from ${text.length})` : ' chars'} in ${(performance.now() - start).toFixed(0)}ms`)
       return cache(page(result))
     } catch (e) {
-      console.log(`  [fetch-url] youtube transcript failed (${e}), falling back to static fetch`)
+      log.debug(`  [fetch-url] youtube transcript failed (${e}), falling back to static fetch`)
     }
   }
 
@@ -243,7 +263,7 @@ export async function fetchUrl(url: string): Promise<FetchedPage> {
   const indexed = await fetchIndexedDocument(url)
   if (indexed && indexed.text.length >= MIN_PAGE_CHARS) {
     const result = indexed.text.slice(0, MAX_CHARS)
-    console.log(`  [fetch-url] ${indexed.provider} ${url} — ${result.length} chars in ${(performance.now() - start).toFixed(0)}ms`)
+    log.debug(`  [fetch-url] ${indexed.provider} ${url} — ${result.length} chars in ${(performance.now() - start).toFixed(0)}ms`)
     return cache(page(result))
   }
 
@@ -251,30 +271,30 @@ export async function fetchUrl(url: string): Promise<FetchedPage> {
     const text = await fetchStatic(url)
     if (text.length >= MIN_PAGE_CHARS) {
       const result = text.slice(0, MAX_CHARS)
-      console.log(`  [fetch-url] static ${url} — ${result.length}${text.length > MAX_CHARS ? ` chars (truncated from ${text.length})` : ' chars'} in ${(performance.now() - start).toFixed(0)}ms`)
+      log.debug(`  [fetch-url] static ${url} — ${result.length}${text.length > MAX_CHARS ? ` chars (truncated from ${text.length})` : ' chars'} in ${(performance.now() - start).toFixed(0)}ms`)
       return cache(page(result))
     }
-    console.log(`  [fetch-url] static fetch short (${text.length} chars), trying Playwright`)
+    log.debug(`  [fetch-url] static fetch short (${text.length} chars), trying Playwright`)
   } catch (err) {
     // A blocked redirect target must not fall through to Playwright, which would follow it.
     if (err instanceof BlockedUrlError) {
-      console.warn(`  [fetch-url] blocked redirect from ${url} — ${err.message}`)
+      log.warn(`  [fetch-url] blocked redirect from ${url} — ${err.message}`)
       return failed(url, err)
     }
     if (err instanceof HttpError && proxyAgent) {
       // With a proxy (Tor), HTTP errors mean the exit node is blocked — Playwright would also fail or timeout
-      console.log(`  [fetch-url] HTTP ${err.status} via proxy — skipping Playwright`)
+      log.debug(`  [fetch-url] HTTP ${err.status} via proxy — skipping Playwright`)
       return cache(failed(url, `HTTP ${err.status}`))
     }
-    console.log(`  [fetch-url] static fetch failed: ${err}, trying Playwright`)
+    log.debug(`  [fetch-url] static fetch failed: ${err}, trying Playwright`)
   }
   try {
     const text = await fetchWithPlaywright(url)
     const result = text.slice(0, MAX_CHARS)
-    console.log(`  [fetch-url] playwright ${url} — ${result.length}${text.length > MAX_CHARS ? ` chars (truncated from ${text.length})` : ' chars'} in ${(performance.now() - start).toFixed(0)}ms`)
+    log.debug(`  [fetch-url] playwright ${url} — ${result.length}${text.length > MAX_CHARS ? ` chars (truncated from ${text.length})` : ' chars'} in ${(performance.now() - start).toFixed(0)}ms`)
     return cache(page(result))
   } catch (err) {
-    console.log(`  [fetch-url] playwright failed: ${err}`)
+    log.debug(`  [fetch-url] playwright failed: ${err}`)
     return cache(failed(url, err))
   }
 }
@@ -286,7 +306,7 @@ function buildPageUrl(url: string, page: number): string {
 }
 
 export async function fetchUrlAllPages(url: string, maxPages = DEFAULT_MAX_PAGES): Promise<string> {
-  console.log(`  [fetch-url] page 1: ${url}`)
+  log.debug(`  [fetch-url] page 1: ${url}`)
   const firstPage = await fetchUrl(url)
   if (!firstPage.ok) return firstPage.error
   const first = firstPage.text
@@ -296,45 +316,45 @@ export async function fetchUrlAllPages(url: string, maxPages = DEFAULT_MAX_PAGES
   const seen = new Set([first])
   for (let p = 2; p <= limit; p++) {
     const pageUrl = buildPageUrl(url, p)
-    console.log(`  [fetch-url] page ${p}: ${pageUrl}`)
+    log.debug(`  [fetch-url] page ${p}: ${pageUrl}`)
     const next = await fetchUrl(pageUrl)
     const content = next.ok ? next.text : ''
     if (content.length < MIN_PAGE_CHARS) {
-      console.log(`  [fetch-url] page ${p} empty/error — stopping at ${p - 1} pages`)
+      log.debug(`  [fetch-url] page ${p} empty/error — stopping at ${p - 1} pages`)
       break
     }
     if (seen.has(content)) {
-      console.log(`  [fetch-url] page ${p} duplicate — site ignores page param, stopping at ${p - 1} pages`)
+      log.debug(`  [fetch-url] page ${p} duplicate — site ignores page param, stopping at ${p - 1} pages`)
       break
     }
     // Same length as previous page = near-duplicate (e.g. file-listing pagination with same structure)
     if (content.length === pages[pages.length - 1].length) {
-      console.log(`  [fetch-url] page ${p} same length as previous — non-content pagination, stopping at ${p - 1} pages`)
+      log.debug(`  [fetch-url] page ${p} same length as previous — non-content pagination, stopping at ${p - 1} pages`)
       break
     }
     seen.add(content)
     pages.push(content)
   }
 
-  console.log(`  [fetch-url] fetched ${pages.length} page(s) total for ${url}`)
+  log.debug(`  [fetch-url] fetched ${pages.length} page(s) total for ${url}`)
   if (pages.length === 1) return first
   return pages.map((p, i) => `--- Page ${i + 1} ---\n${p}`).join('\n\n')
 }
 
 // Max chunks to process serially (covers up to MAX_SUMMARIZE_CHUNKS × SMALL_MODEL_INPUT_CHARS chars)
-const MAX_SUMMARIZE_CHUNKS = parseInt(process.env.FETCH_SUMMARIZE_MAX_CHUNKS ?? '6')
+const MAX_SUMMARIZE_CHUNKS = config.fetchSummarizeMaxChunks
 /** Hard cap per URL regardless of budget — prevents one URL consuming the whole context.
  *
  *  The env var is the default only: Admin → Settings overrides it, and callers pass the resolved
  *  value in. Kept exported so the admin route can show what an unset setting resolves to. */
-export const DEFAULT_MAX_URL_CONTEXT_CHARS = parseInt(process.env.FETCH_MAX_URL_CONTEXT_CHARS ?? '40000')
+export const DEFAULT_MAX_URL_CONTEXT_CHARS = config.fetchMaxUrlContextChars
 // Floor per URL when a budget is split across many URLs — below this, summarizing/truncating isn't worth it
 export const MIN_URL_CONTEXT_CHARS = 8000
 /** The raw scrape ceiling, exported so the admin route can refuse a per-URL cap above it. */
 export const SCRAPE_MAX_CHARS = MAX_CHARS
 
 if (MAX_CHARS < DEFAULT_MAX_URL_CONTEXT_CHARS) {
-  console.warn(`[fetch-url] misconfiguration: FETCH_MAX_CHARS (${MAX_CHARS}) is less than FETCH_MAX_URL_CONTEXT_CHARS (${DEFAULT_MAX_URL_CONTEXT_CHARS}). The raw scrape ceiling will clip content before the context cap or summarizer ever run, effectively disabling both for single-page fetches. Set FETCH_MAX_CHARS >= FETCH_MAX_URL_CONTEXT_CHARS.`)
+  log.warn(`[fetch-url] misconfiguration: FETCH_MAX_CHARS (${MAX_CHARS}) is less than FETCH_MAX_URL_CONTEXT_CHARS (${DEFAULT_MAX_URL_CONTEXT_CHARS}). The raw scrape ceiling will clip content before the context cap or summarizer ever run, effectively disabling both for single-page fetches. Set FETCH_MAX_CHARS >= FETCH_MAX_URL_CONTEXT_CHARS.`)
 }
 
 /** Least a summary must shrink its input to be worth generating.
@@ -424,10 +444,10 @@ export async function summarizeContent(url: string, content: string, targetChars
     const capped = combined.length > room
       ? combined.slice(0, room) + '\n[summary truncated to fit context]'
       : combined
-    console.log(`  [fetch-url] summarised ${hostname}: ${covered}/${content.length} chars read → ${capped.length + unreadNote.length} chars (${numChunks} chunks) in ${(performance.now() - start).toFixed(0)}ms`)
+    log.debug(`  [fetch-url] summarised ${hostname}: ${covered}/${content.length} chars read → ${capped.length + unreadNote.length} chars (${numChunks} chunks) in ${(performance.now() - start).toFixed(0)}ms`)
     return { content: capped + unreadNote, unread: content.length - covered }
   } catch (err) {
-    console.warn(`  [fetch-url] summarise failed for ${hostname}: ${err}`)
+    log.warn(`  [fetch-url] summarise failed for ${hostname}: ${err}`)
     return { content: content.slice(0, targetChars) + '\n[content truncated to fit context]', unread: 0 }
   }
 }
@@ -451,7 +471,7 @@ export async function processUrlsForContext(
     // The reason is logged, not just the outcome: with summarizing enabled, a run that truncates
     // anyway otherwise looks like the toggle is broken.
     const why = summarize ? 'truncated — too close to the cap for summarizing to be worth it' : 'truncated'
-    console.log(`  [fetch-url] content for ${hostname}: ${content.length} → ${truncated.length} chars (${why})`)
+    log.debug(`  [fetch-url] content for ${hostname}: ${content.length} → ${truncated.length} chars (${why})`)
     return { url, content: truncated, outcome: { action: 'truncated' as const, from: content.length, to: truncated.length, unread: 0 } }
   }))
 }

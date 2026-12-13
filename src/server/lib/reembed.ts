@@ -1,5 +1,6 @@
 import { sqlite } from './db.ts'
 import { embedTexts } from './embeddings.ts'
+import { log } from './log.ts'
 
 /** Rebuilds vectors whose text is still on disk.
  *
@@ -36,7 +37,7 @@ async function reembedTable(t: ChunkTable): Promise<number> {
   const missing = countMissing(t)
   if (missing === 0) return 0
 
-  console.log(`  [reembed] ${missing} ${t.label} chunk(s) have text but no vector — rebuilding`)
+  log.info(`  [reembed] ${missing} ${t.label} chunk(s) have text but no vector — rebuilding`)
   const insert = sqlite.prepare(`INSERT INTO ${t.vectors} (chunk_id, embedding) VALUES (?,?)`)
   let done = 0
 
@@ -54,10 +55,10 @@ async function reembedTable(t: ChunkTable): Promise<number> {
       page.forEach((chunk, i) => insert.run(chunk.chunkId, JSON.stringify(embeddings[i])))
     })()
     done += page.length
-    if (done < missing) console.log(`  [reembed] ${t.label}: ${done}/${missing}`)
+    if (done < missing) log.info(`  [reembed] ${t.label}: ${done}/${missing}`)
   }
 
-  console.log(`  [reembed] ${t.label}: ${done} vector(s) rebuilt`)
+  log.info(`  [reembed] ${t.label}: ${done} vector(s) rebuilt`)
   return done
 }
 
@@ -70,7 +71,7 @@ export async function reembedMissingVectors(): Promise<number> {
     try {
       total += await reembedTable(table)
     } catch (e) {
-      console.error(`  [reembed] ${table.label} chunks failed, will retry at next start: ${e instanceof Error ? e.message : e}`)
+      log.error(`  [reembed] ${table.label} chunks failed, will retry at next start: ${e instanceof Error ? e.message : e}`)
     }
   }
   return total

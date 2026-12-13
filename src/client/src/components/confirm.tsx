@@ -78,7 +78,7 @@ export function ConfirmProvider({ children }: { children: React.ReactNode }) {
             <p className="text-sm text-gray-200 whitespace-pre-line">{pending.req.message}</p>
             {pending.req.option && (
               <label className="flex items-start gap-2 text-sm text-gray-300">
-                <input type="checkbox" className="mt-0.5" onChange={e => pending.req.option!.onChange(e.target.checked)} />
+                <input type="checkbox" className="mt-0.5" onChange={e => pending.req.option?.onChange(e.target.checked)} />
                 {pending.req.option.label}
               </label>
             )}

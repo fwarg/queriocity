@@ -65,7 +65,7 @@ export function GlobalGraph({ tags, spaces, tag, onTagChange, onOpenResource, on
   const fill = (n: LibraryGraphNode) => {
     if (!byTopic) return n.group ? colourOf.get(n.group) ?? OTHER_COLOUR : NODE_FILL[n.kind]
     const i = topicIndex.get(n.id)
-    if (focused) return i !== undefined && topics![i] === focused ? groupColour(i) : DIMMED
+    if (focused) return i !== undefined && topics?.[i] === focused ? groupColour(i) : DIMMED
     return i === undefined ? DIMMED : groupColour(i)
   }
   // A topic's unlinked notes are not graph nodes; say so rather than let the topic look smaller.

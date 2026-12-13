@@ -12,6 +12,7 @@ import { generateText } from 'ai'
 import { getChatModel } from '../lib/llm.ts'
 import { collectResourceText } from '../lib/files/resource-context.ts'
 import { operationPrompt, TRANSFORM_MAX_CHARS } from '../lib/files/transforms.ts'
+import { log } from '../lib/log.ts'
 
 export const memoriesRouter = new Hono<AppEnv>()
 
@@ -62,11 +63,11 @@ memoriesRouter.post('/:spaceId/rebuild-chat-index', async (c) => {
     for (let i = 0; i < chats.length; i++) {
       send({ processing: i + 1, total })
       try { await indexSession(chats[i].id) }
-      catch (e) { console.error(`[chat-index] failed for ${chats[i].id.slice(0, 8)}:`, e); errors++ }
+      catch (e) { log.error(`[chat-index] failed for ${chats[i].id.slice(0, 8)}:`, e); errors++ }
     }
     send({ done: true, total, errors })
     ctrl.close()
-  })().catch(e => { console.error('[rebuild-chat-index]', e); ctrl.close() })
+  })().catch(e => { log.error('[rebuild-chat-index]', e); ctrl.close() })
   return new Response(body, {
     headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' },
   })
@@ -193,14 +194,14 @@ memoriesRouter.post('/:spaceId/recreate-memories', async (c) => {
         try {
           await extractMemoriesPostHoc(spaceId, session.id, userContent, assistantContent, sources)
         } catch (e) {
-          console.error(`  [recreate] extraction failed for session ${session.id.slice(0, 8)}:`, e)
+          log.error(`  [recreate] extraction failed for session ${session.id.slice(0, 8)}:`, e)
           errors++
         }
       }
     }
     send({ done: true, total, errors })
     ctrl.close()
-  })().catch(e => { console.error('[recreate] stream error:', e); ctrl.close() })
+  })().catch(e => { log.error('[recreate] stream error:', e); ctrl.close() })
 
   return new Response(body, {
     headers: {
@@ -250,7 +251,7 @@ memoriesRouter.post('/:spaceId/transform', zValidator('json', z.object({
   const { text: context, chunkCount } = collectResourceText(targetIds, TRANSFORM_MAX_CHARS)
   if (!context) return c.json({ error: 'No resource content found in this space' }, 400)
 
-  console.log(`\n━━━ [transform:${operation}] space=${spaceId}  ${chunkCount} chunks  ${context.length} chars`)
+  log.info(`\n━━━ [transform:${operation}] space=${spaceId}  ${chunkCount} chunks  ${context.length} chars`)
 
   const { text } = await generateText({
     model: getChatModel(),
@@ -263,7 +264,7 @@ memoriesRouter.post('/:spaceId/transform', zValidator('json', z.object({
   const label = operation === 'summarize' ? 'Resource summary' : operation
   const content = `${label}: ${text.trim()}`
   const memoryId = await saveMemory(spaceId, content, 'extraction')
-  console.log(`  [transform] saved memory ${memoryId}`)
+  log.info(`  [transform] saved memory ${memoryId}`)
   return c.json({ memoryId, content: text.trim() })
 })
 

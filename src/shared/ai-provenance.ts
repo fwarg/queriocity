@@ -22,7 +22,8 @@ const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 const QUERIOCITY_NS = 'https://github.com/fredrikwarg/queriocity/ns/1.0/'
 
 function escapeXml(value: string): string {
-  return value.replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]!)
+  const entity: Record<string, string> = { '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }
+  return value.replace(/[<>&"]/g, c => entity[c] ?? c)
 }
 
 /** The prompt is deliberately absent: it would travel with any shared image and expose what the
@@ -60,7 +61,8 @@ function crc32(bytes: Uint8Array): number {
     }
   }
   let crc = 0xffffffff
-  for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff]! ^ (crc >>> 8)
+  // A Uint32Array index within 0..255 always reads a number.
+  for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8)
   return (crc ^ 0xffffffff) >>> 0
 }
 
@@ -156,6 +158,6 @@ export function reapplyProvenance(png: Uint8Array, original: Uint8Array | null, 
 export function markSvg(svg: string, creatorTool: string, model?: string): string {
   const openTag = svg.match(/<svg\b[^>]*>/i)
   if (!openTag) return svg
-  const at = openTag.index! + openTag[0].length
+  const at = (openTag.index ?? 0) + openTag[0].length
   return `${svg.slice(0, at)}\n<metadata>${xmpPacket(creatorTool, model)}</metadata>${svg.slice(at)}`
 }

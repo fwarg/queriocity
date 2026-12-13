@@ -2,13 +2,17 @@ import { Hono } from 'hono'
 import { db, spaces, chatSessions, spaceMemories, spaceFiles, messages } from '../lib/db.ts'
 import { eq, and, sql, count } from 'drizzle-orm'
 import { zValidator } from '@hono/zod-validator'
+import { discardRun } from '../lib/stream-buffer.ts'
 import { z } from 'zod'
+import { SPACE_NAME_MAX } from '../../shared/limits.ts'
 import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
 import { randomUUID } from 'crypto'
 import { canUnlock, describeContents, monitorsInSpace, sessionIdsInSpace } from '../lib/space-lock.ts'
 import { deleteSessionImages } from '../lib/image-store.ts'
 import { deindexSession } from '../lib/chat-indexer.ts'
 import { deleteMemoryEmbeddings } from '../lib/memory/index.ts'
+import { log } from '../lib/log.ts'
+import { epochSeconds } from '../lib/epoch.ts'
 
 export const spacesRouter = new Hono<AppEnv>()
 
@@ -53,11 +57,11 @@ spacesRouter.get('/', async (c) => {
     .where(eq(spaces.userId, userId))
     .orderBy(spaces.createdAt)
 
-  return c.json(rows.map(r => ({ ...r, createdAt: r.createdAt instanceof Date ? Math.floor(r.createdAt.getTime() / 1000) : r.createdAt })))
+  return c.json(rows.map(r => ({ ...r, createdAt: r.createdAt instanceof Date ? epochSeconds(r.createdAt) : r.createdAt })))
 })
 
 spacesRouter.post('/', zValidator('json', z.object({
-  name: z.string().min(1).max(100),
+  name: z.string().min(1).max(SPACE_NAME_MAX),
   kind: z.enum(['space', 'collection']).optional().default('space'),
   // Settable at creation so the recommended flow — lock the space *before* putting anything in it —
   // needs no second call, and so the lock is in place before the first document arrives.
@@ -71,7 +75,7 @@ spacesRouter.post('/', zValidator('json', z.object({
   return c.json({
     id, name, kind, offline,
     chatCount: 0, memoryCount: 0, resourceCount: 0,
-    createdAt: Math.floor(now.getTime() / 1000),
+    createdAt: epochSeconds(now),
   }, 201)
 })
 
@@ -80,7 +84,7 @@ spacesRouter.post('/', zValidator('json', z.object({
  *  The lock is asymmetric on purpose — see canUnlock in lib/space-lock.ts — and so is the kind:
  *  a collection may become a space, never the reverse. */
 spacesRouter.patch('/:id', zValidator('json', z.object({
-  name: z.string().min(1).max(100).optional(),
+  name: z.string().min(1).max(SPACE_NAME_MAX).optional(),
   offline: z.boolean().optional(),
   kind: z.enum(['space', 'collection']).optional(),
 })), async (c) => {
@@ -131,9 +135,9 @@ spacesRouter.patch('/:id', zValidator('json', z.object({
   if (kind !== undefined) update.kind = kind
   await db.update(spaces).set(update).where(eq(spaces.id, id))
   if (offline !== undefined && offline !== space.offline) {
-    console.log(`  [space] ${id} ${offline ? 'locked (offline)' : 'unlocked'}`)
+    log.info(`  [space] ${id} ${offline ? 'locked (offline)' : 'unlocked'}`)
   }
-  if (kind !== undefined && kind !== space.kind) console.log(`  [space] ${id} promoted to a space`)
+  if (kind !== undefined && kind !== space.kind) log.info(`  [space] ${id} promoted to a space`)
   return c.json({ ok: true })
 })
 
@@ -153,6 +157,7 @@ spacesRouter.delete('/:id', async (c) => {
   if (space.offline) {
     const sessionIds = await sessionIdsInSpace(id)
     for (const sessionId of sessionIds) {
+      discardRun(sessionId, userId)
       const rows = await db.select({ content: messages.content }).from(messages)
         .where(eq(messages.sessionId, sessionId)).all()
       await deleteSessionImages(rows.map(r => r.content))
@@ -165,7 +170,7 @@ spacesRouter.delete('/:id', async (c) => {
       await db.delete(chatSessions).where(eq(chatSessions.id, sessionId))
     }
     deletedChats = sessionIds.length
-    if (deletedChats) console.log(`  [space] deleted ${deletedChats} chat(s) with locked space ${id}`)
+    if (deletedChats) log.info(`  [space] deleted ${deletedChats} chat(s) with locked space ${id}`)
   }
 
   // space_memories cascades from spaces, but memory_embeddings is vec0 and cannot, so collect the

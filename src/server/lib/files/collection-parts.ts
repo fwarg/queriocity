@@ -4,6 +4,7 @@ import { sqlite } from '../db.ts'
 import { languageModel, modelTarget, SMALL_MODEL_INPUT_CHARS } from '../llm.ts'
 import { LANGUAGE_RULE } from './transforms.ts'
 import { withoutThinking } from './collection-digests.ts'
+import { log } from '../log.ts'
 
 /** A document as numbered parts, for exploring it a part at a time (turn/collection-agent.ts).
  *
@@ -93,7 +94,7 @@ async function outlineLine(fileId: string, part: DocPart, abortSignal?: AbortSig
     return line
   } catch (e) {
     if (abortSignal?.aborted) throw e
-    console.error(`  [outline] part ${part.index} of ${fileId} failed:`, e)
+    log.error(`  [outline] part ${part.index} of ${fileId} failed:`, e)
     return part.text.replace(/\s+/g, ' ').slice(0, 120) + '…'
   }
 }

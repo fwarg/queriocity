@@ -39,7 +39,7 @@ const decode = (b64: string) => new Uint8Array(Buffer.from(b64, 'base64'))
 function parseSize(size: string | undefined): { width: number; height: number } | null {
   const m = /^(\d+)\s*[x×]\s*(\d+)$/i.exec(size?.trim() ?? '')
   if (!m) return null
-  return { width: parseInt(m[1]!, 10), height: parseInt(m[2]!, 10) }
+  return { width: parseInt(m[1], 10), height: parseInt(m[2], 10) }
 }
 
 async function postJson(url: string, body: unknown): Promise<Record<string, unknown>> {

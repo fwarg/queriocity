@@ -1,5 +1,6 @@
 import { emptyOutcome, type ProviderOutcome, type SearchProvider } from '../types.ts'
 import { SEARCH_TIMEOUT_MS } from '../timeout.ts'
+import { log } from '../../log.ts'
 
 // Keyed by the generic SEARCH_API_PROVIDER/SEARCH_API_KEY pair it was configured with before
 // providers became plugins, so existing deployments keep working. Read per call.
@@ -19,7 +20,7 @@ async function search(query: string, count: number): Promise<ProviderOutcome> {
   try {
     const res = await fetch(url.toString(), { signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS()) })
     if (!res.ok) {
-      console.error(`  [mojeek] HTTP ${res.status} for "${query}"`)
+      log.error(`  [mojeek] HTTP ${res.status} for "${query}"`)
       return emptyOutcome(true, `HTTP ${res.status}`)
     }
     const data = await res.json() as {
@@ -29,18 +30,18 @@ async function search(query: string, count: number): Promise<ProviderOutcome> {
     if (r?.status && r.status !== 'OK') {
       // Documented example: "ERROR: Daily Limit Reached". How an exhausted balance or a bad key is
       // reported is undocumented; assumed to arrive here too, and kept verbatim for the admin panel.
-      console.error(`  [mojeek] status=${r.status} for "${query}"`)
+      log.error(`  [mojeek] status=${r.status} for "${query}"`)
       return emptyOutcome(true, r.status)
     }
     const results = (r?.results ?? [])
       .filter(x => x.url)
       .map(x => ({ title: x.title ?? '', url: x.url as string, content: x.desc ?? '' }))
       .slice(0, count)
-    console.log(`  [mojeek] q="${query}" — ${(performance.now() - start).toFixed(0)}ms → ${results.length} results`)
+    log.debug(`  [mojeek] q="${query}" — ${(performance.now() - start).toFixed(0)}ms → ${results.length} results`)
     return { results, engines: new Set(), errors: [], failed: false }
   } catch (e) {
     const reason = e instanceof Error ? e.message : String(e)
-    console.error(`  [mojeek] failed for "${query}": ${reason}`)
+    log.error(`  [mojeek] failed for "${query}": ${reason}`)
     return emptyOutcome(true, reason)
   }
 }

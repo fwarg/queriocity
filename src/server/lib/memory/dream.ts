@@ -8,6 +8,7 @@ import { getSmallModel, getChatModel, getThinkingModelOrFallback, localTurnModel
 import { contextCharBudget } from '../trim-messages.ts'
 import { semanticChunk } from '../chunker.ts'
 import { getSpaceMemories, deleteMemoryEmbeddings, backfillMemoryEmbeddings } from './store.ts'
+import { log } from '../log.ts'
 
 /** Output: the compacted facts, one per line prefixed with "- ". */
 const compactSystem = (targetChars: number) => `You are a memory compactor. Given a list of facts from a user's space memory:
@@ -53,7 +54,7 @@ export async function compactSpaceMemories(
     .filter(l => l.length > 5 && l.length < 700)
 
   if (!newFacts.length) {
-    console.log(`  [compact] aborted — LLM returned no facts for space ${spaceId.slice(0, 8)}`)
+    log.info(`  [compact] aborted — LLM returned no facts for space ${spaceId.slice(0, 8)}`)
     return false
   }
 
@@ -74,7 +75,7 @@ export async function compactSpaceMemories(
   })
   deleteMemoryEmbeddings(memories.map(m => m.id))
   await backfillMemoryEmbeddings(newMemories)
-  console.log(`  [compact] ${memories.length} → ${newFacts.length} memories${kept.length ? ` (+${kept.length} always-keep)` : ''} in ${Math.round(performance.now() - t0)}ms for space ${spaceId.slice(0, 8)}`)
+  log.info(`  [compact] ${memories.length} → ${newFacts.length} memories${kept.length ? ` (+${kept.length} always-keep)` : ''} in ${Math.round(performance.now() - t0)}ms for space ${spaceId.slice(0, 8)}`)
   return true
 }
 
@@ -158,7 +159,7 @@ export async function deepDreamSpace(
   const extractedLines = allExtracted.map(f => `- ${f}`)
 
   if (!extractedLines.length && !manualLines.length) {
-    console.log(`  [deep-dream] nothing to synthesise for space ${spaceId.slice(0, 8)}, skipping`)
+    log.info(`  [deep-dream] nothing to synthesise for space ${spaceId.slice(0, 8)}, skipping`)
     return false
   }
 
@@ -179,7 +180,7 @@ export async function deepDreamSpace(
     .filter(l => l.length > 5 && l.length < 700)
 
   if (!newFacts.length) {
-    console.log(`  [deep-dream] synthesis returned no facts for space ${spaceId.slice(0, 8)}`)
+    log.info(`  [deep-dream] synthesis returned no facts for space ${spaceId.slice(0, 8)}`)
     return false
   }
 
@@ -205,7 +206,7 @@ export async function deepDreamSpace(
   deleteMemoryEmbeddings(replaced.map(m => m.id))
   await backfillMemoryEmbeddings(newMemories)
 
-  console.log(`  [deep-dream] ${existing.length} → ${newFacts.length + manualMemories.length} memories in ${Math.round(performance.now() - t0)}ms for space ${spaceId.slice(0, 8)}`)
+  log.info(`  [deep-dream] ${existing.length} → ${newFacts.length + manualMemories.length} memories in ${Math.round(performance.now() - t0)}ms for space ${spaceId.slice(0, 8)}`)
 
   // Stage 3: compression guard — if still over budget run a final compact
   const newTotal = newFacts.reduce((n, f) => n + estimateTokens(f), 0)
@@ -223,7 +224,7 @@ export async function runDream() {
     getAppSetting('dream_deep', 'false').then(v => v === 'true'),
   ])
   const allSpaces = await db.select({ id: spaces.id }).from(spaces)
-  console.log(`  [dream] checking ${allSpaces.length} spaces (threshold=${threshold}, target=${target}, deep=${deep})`)
+  log.info(`  [dream] checking ${allSpaces.length} spaces (threshold=${threshold}, target=${target}, deep=${deep})`)
   for (const sp of allSpaces) {
     // Per space, as suggestUserMemories already does for each session. Compaction feeds whole
     // conversations to the model, so one space large enough to overflow the context used to throw
@@ -244,8 +245,8 @@ export async function runDream() {
         await compactSpaceMemories(sp.id, target, threshold)
       }
     } catch (e) {
-      console.error(`  [dream] space ${sp.id} failed, continuing:`, e)
+      log.error(`  [dream] space ${sp.id} failed, continuing:`, e)
     }
   }
-  console.log(`  [dream] done`)
+  log.info(`  [dream] done`)
 }

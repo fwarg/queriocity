@@ -4,6 +4,7 @@
 
 import type { LanguageModelMiddleware } from 'ai'
 import { CHARS_PER_TOKEN } from './llm.ts'
+import { log } from './log.ts'
 
 export interface TokenUsage {
   inputTokens: number
@@ -96,7 +97,7 @@ export function modelMiddleware({ onUsage, onTokens, onError }: MeterHooks, prob
       onUsage?.(usage)
       onTokens?.(usage)
     } catch (e) {
-      console.error('  [llm] usage recording failed:', e)
+      log.error('  [llm] usage recording failed:', e)
     }
     // A step that reports no cost must not inherit the previous step's.
     probe.cost = undefined

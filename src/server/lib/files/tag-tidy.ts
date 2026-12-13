@@ -4,6 +4,7 @@ import { listTags } from './tags.ts'
 import { similarTagPairs } from './tag-suggestions.ts'
 import { tagMatchSimilarity } from '../rag-settings.ts'
 import { isUnder, normaliseTag, tagAncestry } from '../../../shared/tags.ts'
+import { log } from '../log.ts'
 
 /** "Tidy tags": the small model reads the user's tag tree and proposes renames that make it more
  *  consistent — merging synonyms, nesting a tag under the one it belongs to, grouping siblings under
@@ -42,7 +43,7 @@ export async function proposeTagTidy(userId: string): Promise<TagChange[]> {
   if (totals.size < 2) return []
   const shown = [...totals].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, MAX_TIDY_TAGS)
   const pairs = await similarTagPairs(shown.map(([path]) => path), await tagMatchSimilarity()).catch(e => {
-    console.warn(`  [tags] no similar-tag hints for tidying: ${e instanceof Error ? e.message : e}`)
+    log.warn(`  [tags] no similar-tag hints for tidying: ${e instanceof Error ? e.message : e}`)
     return [] as Array<[string, string]>
   })
   const hints = pairs.slice(0, MAX_HINT_PAIRS).map(([a, b]) => `- ${a} ~ ${b}`).join('\n')
@@ -68,7 +69,7 @@ export function parseTagChanges(text: string, totals: Map<string, number>): TagC
     if (!from || !to || from === to || !totals.has(from) || isUnder(to, from)) continue
     const overlaps = (a: string, b: string) => isUnder(a, b) || isUnder(b, a)
     if (changes.some(c => overlaps(from, c.from) || overlaps(from, c.to) || overlaps(to, c.from))) continue
-    changes.push({ from, to, count: totals.get(from)!, merges: totals.has(to) })
+    changes.push({ from, to, count: totals.get(from) ?? 0, merges: totals.has(to) })
     if (changes.length === MAX_CHANGES) break
   }
   return changes

@@ -20,7 +20,7 @@ export function buildTagTree(resources: Array<{ tags: string[] }>): TagTreeNode[
   }
   const node = (path: string): TagTreeNode => ({
     path,
-    name: path.split('/').pop()!,
+    name: path.split('/').at(-1) ?? path,
     own: resources.filter(r => r.tags.includes(path)).length,
     total: resources.filter(r => r.tags.some(tag => isUnder(tag, path))).length,
     children: [...paths].filter(p => p.startsWith(`${path}/`) && !p.slice(path.length + 1).includes('/')).sort().map(node),

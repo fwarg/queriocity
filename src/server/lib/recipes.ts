@@ -35,7 +35,7 @@ export function recipePrompt(userId: string, recipe: ActiveRecipe, charBudget: n
       `## Recipe "${recipe.name}": instructions the user chose for this chat`,
       'Follow them. Where they conflict with the user\'s standing preferences or the space\'s memory, these win.',
       ...typed ? [cut(typed, noteRoom)] : [],
-      ...notes.map(n => `### ${n.title}\n${cut(n.body!.trim(), noteRoom)}`),
+      ...notes.map(n => `### ${n.title}\n${cut((n.body ?? '').trim(), noteRoom)}`),
     ].join('\n\n') : '',
     examples: examples.length ? [
       '## Examples to imitate',

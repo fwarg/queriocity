@@ -19,6 +19,7 @@ import { startWeb, webSearchTool, webBlock, EXPLORE_WEB_INSTRUCTION, type WebSea
 import { saveNoteTool, savedNotesBlock, saveFindings, EXPLORE_NOTES_INSTRUCTION, NOTES_WEB_INSTRUCTION, type SavedNote } from './collection-notes.ts'
 import { toStoredSource } from './research.ts'
 import { userQueryOf, withInstructions, withKeepalive, documentSet, type TurnContext, type TurnResult, type TurnSink } from './context.ts'
+import { log } from '../log.ts'
 
 /** Explore mode: an agent reads the picked collections for a targeted question — lists the
  *  documents, searches them, reads the parts that matter, and notes what it finds — then the answer
@@ -76,7 +77,7 @@ async function exploreAndAnswer(ctx: TurnContext, sink: TurnSink): Promise<TurnR
   if (web?.results.length) await sink.emit({ type: 'sources', sources: web.results })
   if (saved?.length) await sink.emit({ type: 'saved_notes', notes: saved.map(({ id, title }) => ({ id, title })) })
   const content = await answerFromNotes(ctx, sink, model, docs, gathered, web, saved)
-  console.log(`  [explore] ${steps} steps, ${notes.length} notes, ${gathered.seen.size} passages seen${web ? `, ${web.results.length} web results` : ''}${saved ? `, ${saved.length} saved to the library` : ''}${endedEarly ? ', ended early' : ''}, ${Date.now() - t0}ms, ${content.length} chars`)
+  log.debug(`  [explore] ${steps} steps, ${notes.length} notes, ${gathered.seen.size} passages seen${web ? `, ${web.results.length} web results` : ''}${saved ? `, ${saved.length} saved to the library` : ''}${endedEarly ? ', ended early' : ''}, ${Date.now() - t0}ms, ${content.length} chars`)
   return { content, sources: (web?.results ?? []).map(toStoredSource), fileSources, cacheable: false, answeredBy: model, savedNoteIds: saved?.map(s => s.id) }
 }
 
@@ -138,7 +139,7 @@ async function explore(ctx: TurnContext, sink: TurnSink, model: ModelTarget, doc
     // text or with "done". Told once which are unread; a second stop is taken as its answer.
     const unread = docs.filter(d => ![...gathered.reads.values()].some(r => r.doc.label === d.label)).map(d => d.label)
     if (saved && unread.length && steps < maxSteps && !result.steps.at(-1)?.toolCalls.length) {
-      console.log(`  [explore] stopped with ${unread.join(', ')} unread; told to continue`)
+      log.debug(`  [explore] stopped with ${unread.join(', ')} unread; told to continue`)
       result = await run([...history.messages, ...result.response.messages, { role: 'user', content: continueNudge(unread) }], maxSteps - steps)
       steps += result.steps.length
       closings.push(result.text.trim())
@@ -149,7 +150,7 @@ async function explore(ctx: TurnContext, sink: TurnSink, model: ModelTarget, doc
     return { steps, endedEarly: steps >= maxSteps && !!result.steps.at(-1)?.toolCalls.length }
   } catch (e) {
     if (ctx.abortSignal.aborted) throw e
-    console.error('  [explore] exploration failed, answering from the notes so far:', e)
+    log.error('  [explore] exploration failed, answering from the notes so far:', e)
     return { steps: step, endedEarly: true }
   }
 }
@@ -158,7 +159,7 @@ async function explore(ctx: TurnContext, sink: TurnSink, model: ModelTarget, doc
 function logStep(n: number, step: { toolCalls: Array<{ toolName: string; input: unknown }>; content: Array<{ type: string; toolName?: string; error?: unknown }> }) {
   const calls = step.toolCalls.map(c => `${c.toolName}(${JSON.stringify(c.input).slice(0, 100)})`).join(', ') || 'no tool call'
   const errors = step.content.filter(p => p.type === 'tool-error').map(p => `${p.toolName}: ${String(p.error instanceof Error ? p.error.message : p.error).slice(0, 120)}`)
-  console.log(`  [explore] step ${n}: ${calls}${errors.length ? ` — failed: ${errors.join('; ')}` : ''}`)
+  log.debug(`  [explore] step ${n}: ${calls}${errors.length ? ` — failed: ${errors.join('; ')}` : ''}`)
 }
 
 function exploreTools(ctx: TurnContext, sink: TurnSink, docs: Doc[], gathered: Gathered): ToolSet {

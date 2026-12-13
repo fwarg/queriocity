@@ -48,7 +48,8 @@ export function footnoteCitations(body: string): string {
   const sources = noteSources(body)
   const marked = outsideCode(body, text => text.replace(MARKER, (m, token: string) => sources.has(token) ? `[^${token}]` : m))
   return marked.replace(SOURCE_LINE, (line: string, token: string) => {
-    const s = sources.get(token)!
+    const s = sources.get(token)
+    if (!s) return line
     // The pattern's leading \s* can span blank lines above the item; those are kept.
     const newlines = line.slice(0, line.search(/\S/)).replace(/[^\n]/g, '')
     return `${newlines}[^${token}]: ${s.url ? `[${s.title}](${s.url})` : s.title}`

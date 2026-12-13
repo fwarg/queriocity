@@ -8,6 +8,7 @@ import type { DocumentScope } from '../files/collection-coverage.ts'
 import type { ContextReport, CollectionMode } from '../../../shared/context.ts'
 import type { RecipePrompt } from '../recipes.ts'
 import { stepEvent, type ProgressStep } from '../progress.ts'
+import type { ChatEvent, WireFileSource, WireSource } from '../../../shared/chat-events.ts'
 import type { UserSettings } from '../../../shared/user-settings.ts'
 
 export const KEEPALIVE_INTERVAL_MS = 15000
@@ -62,8 +63,8 @@ export interface TurnContext {
 export interface TurnResult {
   content: string
   /** In the stored shape; index N-1 is the source cited as [N]. */
-  sources: unknown[]
-  fileSources: unknown[]
+  sources: WireSource[]
+  fileSources: WireFileSource[]
   /** False for answers that must not be replayed from the cache (failures, images). */
   cacheable: boolean
   /** The model that wrote the answer, when the mode alone does not say (see answerModelOf). */
@@ -75,7 +76,7 @@ export interface TurnResult {
 /** Typed writes onto the turn's event stream. */
 export interface TurnSink {
   readonly out: SSEStream
-  emit: (event: { type: string; [k: string]: unknown }) => Promise<void>
+  emit: (event: ChatEvent) => Promise<void>
   step: (step: ProgressStep) => Promise<void>
   /** Sends a context report and remembers it as the turn's latest. */
   context: (report: ContextReport) => Promise<void>
@@ -84,9 +85,12 @@ export interface TurnSink {
   requestApproval?: (req: EgressApprovalRequest) => Promise<boolean>
 }
 
+/** Writes one event of the chat stream protocol. */
+export const writeEvent = (out: Pick<SSEStream, 'writeSSE'>, event: ChatEvent): Promise<void> => out.writeSSE({ data: JSON.stringify(event) })
+
 export function createSink(out: SSEStream, requestApproval?: TurnSink['requestApproval']): TurnSink {
   let lastContext: ContextReport | undefined
-  const emit: TurnSink['emit'] = event => out.writeSSE({ data: JSON.stringify(event) })
+  const emit: TurnSink['emit'] = event => writeEvent(out, event)
   return {
     out,
     emit,

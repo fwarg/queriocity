@@ -1,5 +1,6 @@
 import type { SearchResult } from './search/index.ts'
 import feedsJson from '../data/news_feeds.json'
+import { log } from './log.ts'
 
 const MAX_CONTENT_CHARS = 800
 const MAX_ITEMS_PER_FEED = 10
@@ -79,7 +80,7 @@ async function fetchFeedItems(source: FeedSource, region: string, maxItems: numb
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36' },
     })
     if (!res.ok) {
-      console.warn(`  [rss] ${source.name}: HTTP ${res.status}`)
+      log.warn(`  [rss] ${source.name}: HTTP ${res.status}`)
       return []
     }
     const xml = await res.text()
@@ -111,10 +112,10 @@ async function fetchFeedItems(source: FeedSource, region: string, maxItems: numb
         content: `[${source.name} · ${source.topic} · ${source.type} · ${source.ownership} · ${region}]\n${text}`,
       })
     }
-    console.log(`  [rss] ${source.name}: ${results.length} items`)
+    log.debug(`  [rss] ${source.name}: ${results.length} items`)
     return results
   } catch (e) {
-    console.warn(`  [rss] ${source.name}: fetch failed — ${e instanceof Error ? e.message : e}`)
+    log.warn(`  [rss] ${source.name}: fetch failed — ${e instanceof Error ? e.message : e}`)
     return []
   }
 }
@@ -124,7 +125,7 @@ export async function fetchSelectedFeeds(sourceNames: string[], charsBudget = 50
   const charsPerSource = charsBudget / n
   const itemsPerFeed = Math.min(MAX_ITEMS_PER_FEED, Math.max(1, Math.round(charsPerSource / MAX_CONTENT_CHARS)))
   const contentChars = Math.min(MAX_CONTENT_CHARS, Math.max(200, Math.floor(charsPerSource / itemsPerFeed)))
-  console.log(`  [rss] fetching ${n} sources: up to ${itemsPerFeed} items each, ${contentChars} chars/item (budget=${charsBudget})`)
+  log.debug(`  [rss] fetching ${n} sources: up to ${itemsPerFeed} items each, ${contentChars} chars/item (budget=${charsBudget})`)
 
   const tasks = sourceNames.map(name => {
     const entry = sourceByName.get(name)

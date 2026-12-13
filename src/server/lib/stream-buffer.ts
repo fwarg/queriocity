@@ -1,3 +1,5 @@
+import { log } from './log.ts'
+import { config } from './config.ts'
 // Keeps a generation alive and replayable when the client's connection drops. A thorough-mode
 // answer can take minutes; without this, a brief network blip discards work that is already
 // half-finished, because the SSE response is the only place the text exists.
@@ -7,13 +9,13 @@
 // period — the generation itself is bound to `controller`, not to the HTTP request.
 
 /** How long a generation keeps running after the client disappears. */
-const GRACE_MS = parseInt(process.env.STREAM_RESUME_GRACE_MS ?? '90000', 10)
+const GRACE_MS = config.streamResumeGraceMs
 /** How long a finished run stays replayable, for a client that reconnects just after the end. */
 const FINISHED_TTL_MS = 2 * 60 * 1000
 const MAX_RUNS = 200
 
 /** How long an egress approval waits for the user before it is refused. */
-export const APPROVAL_TIMEOUT_MS = parseInt(process.env.EGRESS_APPROVAL_TIMEOUT_MS ?? '60000', 10)
+export const APPROVAL_TIMEOUT_MS = config.egressApprovalTimeoutMs
 
 interface PendingApproval {
   decide: (allow: boolean) => void
@@ -29,6 +31,8 @@ export interface LiveRun {
   /** Serialized SSE payloads, in emission order. Index + 1 is the SSE event id. */
   events: string[]
   done: boolean
+  /** Its chat was deleted: whatever the generation still produces must not be stored. */
+  discarded: boolean
   controller: AbortController
   updatedAt: number
   graceTimer?: ReturnType<typeof setTimeout>
@@ -59,7 +63,7 @@ export function startRun(sessionId: string, userId: string): LiveRun {
   const previous = runs.get(sessionId)
   if (previous && !previous.done) abandonRun(previous)
   const run: LiveRun = {
-    sessionId, userId, events: [], done: false,
+    sessionId, userId, events: [], done: false, discarded: false,
     controller: new AbortController(), updatedAt: Date.now(), waiters: [],
     approvals: new Map(),
   }
@@ -108,7 +112,7 @@ export function finishRun(run: LiveRun, ttlMs = FINISHED_TTL_MS): void {
 export function awaitApproval(run: LiveRun, id: string, timeoutMs = APPROVAL_TIMEOUT_MS): Promise<boolean> {
   return new Promise<boolean>(resolve => {
     const timer = setTimeout(() => {
-      console.warn(`  [egress] approval ${id} timed out after ${timeoutMs}ms — refused`)
+      log.warn(`  [egress] approval ${id} timed out after ${timeoutMs}ms — refused`)
       settleApproval(run, id, false)
     }, timeoutMs)
     timer.unref?.()
@@ -155,7 +159,7 @@ export function scheduleAbandon(run: LiveRun): void {
   if (run.done || run.graceTimer) return
   run.graceTimer = setTimeout(() => {
     if (run.done) return
-    console.log(`  [stream] no client returned within ${GRACE_MS}ms — abandoning run for session ${run.sessionId}`)
+    log.debug(`  [stream] no client returned within ${GRACE_MS}ms — abandoning run for session ${run.sessionId}`)
     abandonRun(run)
   }, GRACE_MS)
   run.graceTimer.unref?.()
@@ -173,11 +177,21 @@ function abandonRun(run: LiveRun): void {
   finishRun(run)
 }
 
+/** The run's chat is being deleted: stops it and bars what it produced from being stored. A stopped run
+ *  is marked done before its generation has wound down, so one already stopped is barred too. */
+export function discardRun(sessionId: string, userId: string): boolean {
+  const run = runs.get(sessionId)
+  if (!run || run.userId !== userId) return false
+  run.discarded = true
+  if (!run.done) abandonRun(run)
+  return true
+}
+
 /** Explicit stop from the user. Returns false when there is nothing running to stop. */
 export function stopRun(sessionId: string, userId: string): boolean {
   const run = runs.get(sessionId)
   if (!run || run.userId !== userId || run.done) return false
-  console.log(`  [stream] stopped by user — session ${sessionId}`)
+  log.debug(`  [stream] stopped by user — session ${sessionId}`)
   abandonRun(run)
   return true
 }

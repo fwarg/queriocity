@@ -1,16 +1,18 @@
 import { emptyOutcome, type EngineError, type ProviderOutcome, type ProviderResult, type SearchProvider } from '../types.ts'
 import { SEARCH_TIMEOUT_MS } from '../timeout.ts'
+import { log } from '../../log.ts'
+import { envString } from '../../config.ts'
 
 // Read per call, not at module load: a module-level const captures whatever was set when the
 // first importer pulled this in, which makes the value depend on import order (it silently
 // broke a test whose stub server started later).
-const searxngUrl = () => process.env.SEARXNG_URL ?? 'http://localhost:4000'
+export const searxngUrl = () => envString('SEARXNG_URL') ?? 'http://localhost:4000'
 
 // Categories queried when the caller names none. SearXNG otherwise falls back to `general`
 // alone, so engines registered under another category (news, science…) are never reached at
 // all — a working news engine can sit unused while general engines return nothing useful.
 // Applied here rather than at the route so every caller benefits, agentic searches included.
-const defaultCategories = () => process.env.SEARCH_DEFAULT_CATEGORIES?.trim() || undefined
+const defaultCategories = () => envString('SEARCH_DEFAULT_CATEGORIES')
 
 interface Infobox {
   infobox?: string
@@ -39,7 +41,8 @@ async function search(query: string, _count: number, categories?: string): Promi
   const url = new URL('/search', base)
   url.searchParams.set('q', query)
   url.searchParams.set('format', 'json')
-  if (process.env.SEARXNG_ENGINES) url.searchParams.set('engines', process.env.SEARXNG_ENGINES)
+  const pinnedEngines = envString('SEARXNG_ENGINES')
+  if (pinnedEngines) url.searchParams.set('engines', pinnedEngines)
   const effectiveCategories = categories ?? defaultCategories()
   if (effectiveCategories) url.searchParams.set('categories', effectiveCategories)
   url.searchParams.set('language', 'all')
@@ -50,11 +53,11 @@ async function search(query: string, _count: number, categories?: string): Promi
     res = await fetch(url.toString(), { signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS()) })
   } catch (e) {
     const reason = e instanceof Error ? e.message : String(e)
-    console.error(`  [searxng] request failed for "${query}": ${reason}`)
+    log.error(`  [searxng] request failed for "${query}": ${reason}`)
     return emptyOutcome(true, reason)
   }
   if (!res.ok) {
-    console.error(`  [searxng] error: ${res.status} for query "${query}"`)
+    log.error(`  [searxng] error: ${res.status} for query "${query}"`)
     return emptyOutcome(true, `HTTP ${res.status}`)
   }
   const data = await res.json() as {
@@ -65,7 +68,7 @@ async function search(query: string, _count: number, categories?: string): Promi
   // unresponsive_engines is [engine, reason] tuples, e.g. ["brave", "Suspended: too many requests"]
   const errors: EngineError[] = (data.unresponsive_engines ?? []).map(([engine, reason]) => ({ engine, reason }))
   if (errors.length) {
-    console.warn(`  [searxng] unresponsive engines for "${query}": ${errors.map(e => `${e.engine} (${e.reason})`).join(', ')}`)
+    log.warn(`  [searxng] unresponsive engines for "${query}": ${errors.map(e => `${e.engine} (${e.reason})`).join(', ')}`)
   }
   const results = [...infoboxResults(data.infoboxes ?? []), ...(data.results ?? []).map(r => ({
     title: r.title ?? '',
@@ -77,7 +80,7 @@ async function search(query: string, _count: number, categories?: string): Promi
   const engines = new Set(results.flatMap(r => r.engines ?? []))
   const ms = (performance.now() - start).toFixed(0)
   const from = engines.size ? ` from ${[...engines].sort().join(', ')}` : ''
-  console.log(`  [searxng] ${base} q="${query}" — ${ms}ms → ${results.length} results${from}`)
+  log.debug(`  [searxng] ${base} q="${query}" — ${ms}ms → ${results.length} results${from}`)
   return { results, engines, errors, failed: false }
 }
 

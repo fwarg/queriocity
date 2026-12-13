@@ -7,13 +7,15 @@ import { trimMessages, CONTEXT_RESERVE_FRACTION } from '../trim-messages.ts'
 import { collectionRagBudget } from './prepare.ts'
 import { AnswerStream } from './stream-answer.ts'
 import { userQueryOf, withInstructions, type TurnContext, type TurnResult, type TurnSink } from './context.ts'
+import { log } from '../log.ts'
 
 /** Flash mode: one model call, no search, answering from memory and picked documents only. */
 export async function runFlashTurn(ctx: TurnContext, sink: TurnSink): Promise<TurnResult> {
   const t0 = Date.now()
   // Plain status rather than a log step: flash has exactly one phase, so a log of it would
-  // be a list of length one. The client pairs this with a ticking timer.
-  await sink.emit({ type: 'status', text: 'Thinking…' })
+  // be a list of length one. The client pairs this with a ticking timer. The key is what the
+  // reader sees, in their language; the text is only for a client too old to know the key.
+  await sink.emit({ type: 'status', text: 'Thinking…', statusKey: 'status.thinking' })
   const { block, fileSources } = await flashBlocks(ctx)
   if (fileSources.length > 0) await sink.emit({ type: 'file_sources', sources: fileSources })
   const system = FLASH_SYSTEM
@@ -32,7 +34,7 @@ export async function runFlashTurn(ctx: TurnContext, sink: TurnSink): Promise<Tu
   // same reasoning-capable model whose <think> output the other modes strip. Flash has no
   // thinking channel, so the extracted thinking is discarded rather than shown.
   const content = await new AnswerStream(sink, { citations: false }).consume(result.stream)
-  console.log(`  [flash] done in ${Date.now() - t0}ms, ${content.length} chars`)
+  log.info(`  [flash] done in ${Date.now() - t0}ms, ${content.length} chars`)
   return { content, sources: [], fileSources, cacheable: true }
 }
 

@@ -1,8 +1,9 @@
 import { isIP } from 'node:net'
-import { and, count, eq, ne } from 'drizzle-orm'
+import { count, eq } from 'drizzle-orm'
 import { db, spaces, chatSessions, spaceMemories, spaceFiles, monitors } from './db.ts'
 import { isBlockedAddress } from './url-guard.ts'
 import { describeModels } from './llm.ts'
+import { rerankBaseUrl } from './reranker.ts'
 
 /** Locked ("offline") spaces: no web search, no URL fetching, no image generation.
  *
@@ -92,13 +93,6 @@ export async function sessionIdsInSpace(spaceId: string): Promise<string[]> {
   return rows.map(r => r.id)
 }
 
-/** True when any space other than `exceptId` is locked — used only for clearer error text. */
-export async function hasOtherLockedSpace(userId: string, exceptId: string): Promise<boolean> {
-  const row = await db.select({ id: spaces.id }).from(spaces)
-    .where(and(eq(spaces.userId, userId), eq(spaces.offline, true), ne(spaces.id, exceptId))).get()
-  return !!row
-}
-
 /** Model endpoints that are not on this machine or LAN.
  *
  *  A locked space removes the model's *tools*, but the model itself is sent the whole document in
@@ -113,7 +107,7 @@ export async function hasOtherLockedSpace(userId: string, exceptId: string): Pro
  *  Every model role is checked: the small and thinking models are sent the document too. */
 export function remoteModelEndpoints(): string[] {
   const remote: string[] = []
-  const rerankURL = process.env.RERANK_BASE_URL ?? process.env.BASE_URL
+  const rerankURL = rerankBaseUrl()
   const endpoints: Array<[string, string | undefined]> = [
     ...describeModels().map(t => [t.role, t.baseURL] as [string, string]),
     ['rerank', rerankURL],

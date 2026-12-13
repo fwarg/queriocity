@@ -4,6 +4,7 @@ import { db, spaceMemories, sqlite } from '../db.ts'
 import { eq, desc } from 'drizzle-orm'
 import { embedText, embedTexts } from '../embeddings.ts'
 import { type MemorySource } from './sources.ts'
+import { log } from '../log.ts'
 
 export interface SpaceMemory {
   id: string
@@ -36,7 +37,7 @@ export async function embedMemory(memoryId: string, content: string): Promise<vo
     sqlite.run('INSERT INTO memory_embeddings(memory_id, embedding) VALUES (?,?)',
       [memoryId, JSON.stringify(embedding)])
   } catch (e) {
-    console.error(`  [memory] embed failed for ${memoryId.slice(0, 8)}:`, e)
+    log.error(`  [memory] embed failed for ${memoryId.slice(0, 8)}:`, e)
   }
 }
 
@@ -63,9 +64,9 @@ export async function backfillMemoryEmbeddings(memories: Array<{ id: string; con
     sqlite.transaction(() => {
       for (let i = 0; i < missing.length; i++) stmt.run(missing[i].id, JSON.stringify(vectors[i]))
     })()
-    console.log(`  [memory] backfilled ${missing.length} memory embeddings`)
+    log.info(`  [memory] backfilled ${missing.length} memory embeddings`)
   } catch (e) {
-    console.error('  [memory] embedding backfill failed:', e)
+    log.error('  [memory] embedding backfill failed:', e)
   }
 }
 

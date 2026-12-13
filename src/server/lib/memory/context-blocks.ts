@@ -11,6 +11,7 @@ import { withoutConfidential } from '../files/confidential.ts'
 import { trustByNote, trustInstruction } from '../files/note-trust.ts'
 import { asDocumentReferences } from '../../../shared/citations.ts'
 import { type MemoryBlock } from './recall.ts'
+import { log } from '../log.ts'
 
 /** Renders retrieved excerpts into a prompt block, spending a token budget newest-relevance-first.
  *
@@ -35,12 +36,14 @@ function renderFileBlock(
     const cost = estimateTokens(chunk.content)
     if (cost > ragRemaining) continue
     ragRemaining -= cost
-    if (!citedFiles.has(chunk.fileId)) {
-      citedFiles.set(chunk.fileId, { filename: chunk.filename, label: `${labelPrefix}${++fileCounter}` })
+    let cited = citedFiles.get(chunk.fileId)
+    if (!cited) {
+      cited = { filename: chunk.filename, label: `${labelPrefix}${++fileCounter}` }
+      citedFiles.set(chunk.fileId, cited)
     }
-    const { label } = citedFiles.get(chunk.fileId)!
+    const { label } = cited
     fileLines.push(`[${label}] ${asDocumentReferences(chunk.content)}`)
-    console.log(`    [rag:${logTag}] ${chunk.content.length} chars: ${JSON.stringify(chunk.content.slice(0, 60))}`)
+    log.info(`    [rag:${logTag}] ${chunk.content.length} chars: ${JSON.stringify(chunk.content.slice(0, 60))}`)
     if (ragRemaining <= 0) break
   }
 
@@ -52,7 +55,7 @@ function renderFileBlock(
   let block = `## ${heading}\n` + fileLines.map(l => `> ${l}`).join('\n\n')
   block += `\n\nWhen your answer draws on the excerpts above, cite them inline using their label (e.g. [${labelPrefix}1]). This is separate from any [N] web-source citations you are also instructed to use elsewhere — use both where appropriate, and do not invent any other citation format. A document's own references appear as (ref. 7): they are not sources, so never cite them as [7].`
 
-  console.log(`  [memory] ${logTag}: ${fileLines.length} chunks, ${fileSources.length} files (~${estimateTokens(block)} tokens)`)
+  log.info(`  [memory] ${logTag}: ${fileLines.length} chunks, ${fileSources.length} files (~${estimateTokens(block)} tokens)`)
   return { block, fileSources }
 }
 
@@ -71,7 +74,7 @@ export async function buildChatFileBlock(
   try {
     fileRows = await searchUploads(query, userId, await ragTopK(), await ragMinRelevance(), withoutNotes ? 'file' : undefined, includeConfidential)
   } catch (e) {
-    console.error('  [memory] chat file RAG failed:', e)
+    log.error('  [memory] chat file RAG failed:', e)
     return { block: '', fileSources: [] }
   }
 
@@ -86,7 +89,7 @@ export async function buildNotesBlock(userId: string, query: string, ragBudget: 
   try {
     hits = await searchUploads(query, userId, await ragTopK(), await ragMinRelevance(), 'note', includeConfidential)
   } catch (e) {
-    console.error('  [memory] notes RAG failed:', e)
+    log.error('  [memory] notes RAG failed:', e)
     return { block: '', fileSources: [] }
   }
   const found = [...hits, ...linkedNoteOpenings(userId, [...new Set(hits.map(h => h.fileId))], includeConfidential)]
@@ -140,7 +143,7 @@ export async function buildCollectionBlock(
       rows = aboveSimilarity(rows, await ragMinSimilarity(), 'rag:collection')
     }
   } catch (e) {
-    console.error('  [memory] collection RAG failed:', e)
+    log.error('  [memory] collection RAG failed:', e)
     return { block: '', fileSources: [] }
   }
 

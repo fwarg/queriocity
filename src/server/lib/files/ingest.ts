@@ -8,6 +8,7 @@ import { deleteFileChunks } from '../vector-cleanup.ts'
 import { extractPdfChunks } from './pdf.ts'
 import { extractImageText } from './image.ts'
 import { describeResource } from './summarise.ts'
+import { log } from '../log.ts'
 
 export const ACCEPTED_MIME_TYPES = new Set([
   'application/pdf',
@@ -139,7 +140,7 @@ export async function ingestFile(
     .get()
   if (existing && chunkCount(existing.id) > 0) return existing.id
   if (existing) {
-    console.warn(`  [ingest] "${filename}" matches ${existing.id}, which has no excerpts — re-ingesting over it`)
+    log.warn(`  [ingest] "${filename}" matches ${existing.id}, which has no excerpts — re-ingesting over it`)
     await removeResource(existing.id)
   }
 

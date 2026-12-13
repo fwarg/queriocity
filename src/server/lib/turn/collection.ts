@@ -8,6 +8,7 @@ import { trimMessages, meterBudgetChars, CONTEXT_RESERVE_FRACTION } from '../tri
 import { thinkingFor, spaceMemoryOnly } from './prepare.ts'
 import { AnswerStream } from './stream-answer.ts'
 import { userQueryOf, withInstructions, withKeepalive, documentSet, type TurnContext, type TurnResult, type TurnSink } from './context.ts'
+import { log } from '../log.ts'
 
 /** Whole-collection mode: every document is in the prompt; Markdown streamed to the user, citing by label. */
 const COLLECTION_SYSTEM = `You work on a collection of documents the user selected, all of which are given below, together with anything the user attaches to their message (for instance a draft of their own).
@@ -77,7 +78,7 @@ async function answerFromCollection(ctx: TurnContext, sink: TurnSink): Promise<T
   })
   const content = await new AnswerStream(sink, { citations: false, showThinking: thinkingFor(ctx).showThinking })
     .consume(onFirstOutput(result.stream, () => sink.step({ kind: 'write' })), { reasoning: true })
-  console.log(`  [collection] ${coverage.fileSources.length} documents (${coverage.mode}) in ${Date.now() - t0}ms, ${content.length} chars`)
+  log.info(`  [collection] ${coverage.fileSources.length} documents (${coverage.mode}) in ${Date.now() - t0}ms, ${content.length} chars`)
   // Not cached: the collection's documents can change under the same question.
   return { content, sources: [], fileSources: coverage.fileSources, cacheable: false, answeredBy: model }
 }

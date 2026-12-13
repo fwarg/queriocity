@@ -11,4 +11,9 @@ bun.lockb
 docker/env.local
 docker/data*/
 tmp/
+temp/
 production/
+eval-results/
+
+# Archify diagrams (local only)
+.archify/

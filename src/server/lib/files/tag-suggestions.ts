@@ -4,6 +4,7 @@ import { listTags } from './tags.ts'
 import { cosineSimilarity } from './topic-cluster.ts'
 import { tagMatchSimilarity, tagPlaceSimilarity } from '../rag-settings.ts'
 import { normaliseTag, tagAncestry, isUnder, parentOf } from '../../../shared/tags.ts'
+import { log } from '../log.ts'
 
 /** Tag suggestions for a resource: the small model's topics, each mapped onto a tag the user already
  *  has where one fits, so the tree grows from what is there rather than from free words. A topic
@@ -39,10 +40,10 @@ export async function suggestedTags(userId: string, topics: string[], tags: stri
         const beside = similarity < match && similarity >= place ? placement(topic, path, known) : null
         if (similarity >= match) matched.set(topic, path)
         if (beside) placed.set(topic, beside)
-        console.log(`  [tags] topic "${topic}" ${similarity >= match ? '→' : beside ? `placed as #${beside} beside` : 'new, nearest'} #${path} (similarity ${similarity.toFixed(3)}, match ${match}, place ${place})`)
+        log.info(`  [tags] topic "${topic}" ${similarity >= match ? '→' : beside ? `placed as #${beside} beside` : 'new, nearest'} #${path} (similarity ${similarity.toFixed(3)}, match ${match}, place ${place})`)
       }
     } catch (e) {
-      console.warn(`  [tags] matching topics by meaning failed: ${e instanceof Error ? e.message : e}`)
+      log.warn(`  [tags] matching topics by meaning failed: ${e instanceof Error ? e.message : e}`)
     }
   }
   const carried = (path: string) => tags.some(tag => isUnder(tag, path))
@@ -71,7 +72,7 @@ function knownTags(userId: string): string[] {
 /** The tag a topic names outright: the same path, else the most used tag ending in it. */
 function lexicalMatch(topic: string, known: string[]): string | null {
   if (known.includes(topic)) return topic
-  const leaf = topic.split('/').pop()!
+  const leaf = topic.split('/').at(-1)
   return known.find(path => path.split('/').pop() === leaf) ?? null
 }
 
@@ -114,7 +115,11 @@ async function vectorsFor(paths: string[]): Promise<number[][]> {
     const vectors = await embedTexts(missing.map(asPhrase), 'similarity')
     vectors.forEach((v, i) => phraseVectors.set(key(missing[i]), v))
   }
-  return paths.map(p => phraseVectors.get(key(p))!)
+  return paths.map(p => {
+    const vector = phraseVectors.get(key(p))
+    if (!vector) throw new Error(`no vector for tag ${p}`)
+    return vector
+  })
 }
 
 /** `plants/garden-roses` → `plants garden roses`: the words an embedding model reads best. */
