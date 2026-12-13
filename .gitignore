@@ -14,3 +14,6 @@ tmp/
 temp/
 production/
 eval-results/
+
+# Archify diagrams (local only)
+.archify/
