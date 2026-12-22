@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { SectionHeader } from './SectionHeader.tsx'
-import { useConfirm } from './confirm.tsx'
+import { useConfirm } from '../hooks/useConfirm.ts'
 import { EmptyState, ErrorBanner, PRIMARY_BTN, RowAction } from './ui.tsx'
 import { errorMessage } from '../lib/errors.ts'
 import { Plus, Pencil, Trash2, Play, X, ChevronDown, ChevronRight } from 'lucide-react'

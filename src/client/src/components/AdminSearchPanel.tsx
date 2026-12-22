@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { useConfirm } from './confirm.tsx'
+import { useConfirm } from '../hooks/useConfirm.ts'
 import {
   fetchSearchPolicy, saveSearchPolicy, resetSearchPolicy,
   type SearchPolicy, type SearchProviderPolicy, type SearchProviderInfo, type SearchProviderStats,

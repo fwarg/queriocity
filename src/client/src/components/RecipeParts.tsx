@@ -3,7 +3,7 @@ import { Plus, X } from 'lucide-react'
 import { fetchSpaces, type Space } from '../lib/api.ts'
 import { useT } from '../lib/i18n.tsx'
 import { LinkPicker } from './LinkPicker.tsx'
-import { COLLECTION_MODE_LABEL_KEYS } from './ChatInput.tsx'
+import { COLLECTION_MODE_LABEL_KEYS } from '../lib/collection-modes.ts'
 import { COLLECTION_MODES } from '@shared/context.ts'
 import { MAX_EXAMPLES, MAX_INSTRUCTION_NOTES, MAX_INSTRUCTION_TEXT, type RecipeSettings } from '@shared/recipes.ts'
 

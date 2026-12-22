@@ -14,7 +14,7 @@ import { SplitNotesDialog } from './SplitNotesDialog.tsx'
 /** Answers shorter than this are one idea already; splitting is offered only above it. */
 const SPLIT_MIN_CHARS = 1500
 import { useT } from '../lib/i18n.tsx'
-import { useConfirm } from './confirm.tsx'
+import { useConfirm } from '../hooks/useConfirm.ts'
 import { NoteEditor } from './NoteEditor.tsx'
 import { useFeedback, FeedbackButtons, FeedbackDetails } from './FeedbackControls.tsx'
 import { answerAsNoteBody } from '../lib/note-from-answer.ts'

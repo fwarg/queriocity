@@ -3,8 +3,11 @@
  *  drops, so they are read from the raw response. */
 
 import type { LanguageModelMiddleware } from 'ai'
-import { CHARS_PER_TOKEN } from './llm.ts'
 import { log } from './log.ts'
+import { config } from './config.ts'
+
+// Read from config, not llm.ts, which imports this module.
+const CHARS_PER_TOKEN = config.charsPerToken
 
 export interface TokenUsage {
   inputTokens: number

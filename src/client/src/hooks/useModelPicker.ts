@@ -1,6 +1,6 @@
 import { useState, useCallback } from 'react'
 import { fetchModelChoices } from '../lib/api.ts'
-import { useConfirm } from '../components/confirm.tsx'
+import { useConfirm } from './useConfirm.ts'
 import { useT } from '../lib/i18n.tsx'
 import type { DefaultModel, ModelChoices, PickableModel } from '@shared/llm-catalogue.ts'
 

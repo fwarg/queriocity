@@ -4,7 +4,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
 import { translate } from '@shared/i18n/index.ts'
 import type { TFunction } from '../lib/i18n.tsx'
-import type { LogStep } from '../components/ProgressLog.tsx'
+import type { LogStep } from '../lib/log-step.ts'
 import type { DoneEvent } from '@shared/chat-events.ts'
 import type { StepKind } from '@shared/progress-step.ts'
 import { ChatRun, guardedView, answerFooter, type ChatChunk, type EgressApproval, type FocusMode } from './chat-run.ts'

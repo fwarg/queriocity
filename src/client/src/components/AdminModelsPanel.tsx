@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { useConfirm } from './confirm.tsx'
+import { useConfirm } from '../hooks/useConfirm.ts'
 import { CloudSpendSummary } from './AdminCloudAccess.tsx'
 import { fetchLlmCatalogue, saveLlmCatalogue, testCloudModel } from '../lib/api.ts'
 import { CATALOGUE_ID_RE, type CloudModel, type CloudModelRole, type CloudProvider, type ExtraBody, type LlmCatalogue, type ProviderKind } from '@shared/llm-catalogue.ts'

@@ -8,8 +8,9 @@ import { ModelPicker } from './ModelPicker.tsx'
 import type { PickableModel } from '@shared/llm-catalogue.ts'
 import { useT } from '../lib/i18n.tsx'
 import type { TranslationKey } from '@shared/i18n/index.ts'
-import { useConfirm } from './confirm.tsx'
+import { useConfirm } from '../hooks/useConfirm.ts'
 import { COLLECTION_MODES, type CollectionMode } from '@shared/context.ts'
+import { COLLECTION_MODE_LABEL_KEYS, COLLECTION_MODE_DESC_KEYS } from '../lib/collection-modes.ts'
 import { GuideLink } from './GuideView.tsx'
 
 type FocusMode = 'flash' | 'balanced' | 'thorough' | 'image'
@@ -659,14 +660,6 @@ function DocumentChip({ title, onRemove }: { title: string; onRemove: () => void
       </span>
     </div>
   )
-}
-
-/** Copy for each way of reading the picked collections, keyed by mode. */
-export const COLLECTION_MODE_LABEL_KEYS: Record<CollectionMode, TranslationKey> = {
-  auto: 'collection.mode.auto', excerpts: 'collection.mode.excerpts', whole: 'collection.mode.whole', explore: 'collection.mode.explore',
-}
-const COLLECTION_MODE_DESC_KEYS: Record<CollectionMode, TranslationKey> = {
-  auto: 'collection.modeDesc.auto', excerpts: 'collection.modeDesc.excerpts', whole: 'collection.modeDesc.whole', explore: 'collection.modeDesc.explore',
 }
 
 /** The mode as shown: with nothing picked only a space's resources are read, and there Auto is

@@ -19,7 +19,7 @@ import { errorMessage } from '../lib/errors.ts'
 import type { TranslationKey } from '@shared/i18n/index.ts'
 import { HUMAN_AUTHOR } from '@shared/note-trust.ts'
 import { GuideLink } from './GuideView.tsx'
-import { useConfirm } from './confirm.tsx'
+import { useConfirm } from '../hooks/useConfirm.ts'
 import type { TopicId } from '@shared/guide/index.ts'
 
 const OPERATIONS: TransformOperation[] = ['summarize', 'keypoints', 'questions', 'outline']

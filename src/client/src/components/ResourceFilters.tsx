@@ -4,7 +4,7 @@ import { isUnder } from '@shared/tags.ts'
 import { deleteTag, renameTag, type Resource } from '../lib/api.ts'
 import { useT } from '../lib/i18n.tsx'
 import { errorMessage } from '../lib/errors.ts'
-import { useConfirm } from './confirm.tsx'
+import { useConfirm } from '../hooks/useConfirm.ts'
 
 /** Which subset of the library the list is showing. `space` is a space id, or the two pseudo-values
  *  below — the library's grouping is space tagging, so the filter is built from it rather than from
