@@ -6,7 +6,7 @@ import { db, monitors, monitorSubscriptions, monitorRuns, users, parseSettings }
 import { eq, and, or, desc } from 'drizzle-orm'
 import { randomUUID } from 'crypto'
 import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
-import { runMonitorNow, computeNextRunAt } from '../lib/monitor-runner.ts'
+import { runMonitorNow, monitorRunState, computeNextRunAt } from '../lib/monitor-runner.ts'
 import { COLLECTION_HOLDS_NO_CHATS, isCollection, ownsSpace } from '../lib/ownership.ts'
 import { isSpaceLocked } from '../lib/space-lock.ts'
 import { MONITOR_MODES } from '../lib/chat-executor.ts'
@@ -159,8 +159,8 @@ monitorsRouter.get('/', async (c) => {
     : []
 
   const result = [
-    ...ownMonitors.map(m => serializeMonitor(m)),
-    ...globalMonitors.map(m => serializeMonitor(m, true)),
+    ...ownMonitors.map(m => ({ ...serializeMonitor(m), ...monitorRunState(m.id, userId) })),
+    ...globalMonitors.map(m => ({ ...serializeMonitor(m, true), ...monitorRunState(m.id, userId) })),
   ]
   return c.json(result)
 })
@@ -262,7 +262,7 @@ monitorsRouter.delete('/:id', async (c) => {
   return c.json({ ok: true })
 })
 
-// Trigger immediate run
+// Start a run now, in the background; the list reports when it is done
 monitorsRouter.post('/:id/run', async (c) => {
   const userId = c.get('userId')
   const id = c.req.param('id')
@@ -277,12 +277,8 @@ monitorsRouter.post('/:id/run', async (c) => {
     if (!sub) return c.json({ error: 'Not subscribed' }, 403)
   }
 
-  try {
-    if (!await runMonitorNow(monitor, userId)) return c.json({ error: 'Not run: the monitor\'s space is locked, and a monitor searches the web.', code: 'monitor_space_locked' }, 409)
-    return c.json({ ok: true })
-  } catch (e) {
-    return c.json({ error: e instanceof Error ? e.message : 'Run failed' }, 500)
-  }
+  if (!await runMonitorNow(monitor, userId)) return c.json({ error: 'Not run: the monitor\'s space is locked, and a monitor searches the web.', code: 'monitor_space_locked' }, 409)
+  return c.json({ ok: true }, 202)
 })
 
 // List runs for a monitor (current user's runs)

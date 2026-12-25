@@ -77,7 +77,7 @@ export async function runDueMonitors(): Promise<void> {
         let ran = false
         for (const userId of userIds) {
           try {
-            if (await runMonitorForUser(monitor, userId)) ran = true
+            if (await trackedRun(monitor, userId)) ran = true
           } catch (e) {
             log.error(`[monitor] run failed for monitor=${monitor.id} user=${userId}:`, e)
           }
@@ -97,12 +97,39 @@ export async function runDueMonitors(): Promise<void> {
   }
 }
 
-/** False when the monitor's space is locked and nothing ran. */
+/** Starts a run without waiting for it; its outcome is read from `monitorRunState`. False when the
+ *  monitor's space is locked and nothing was started. */
 export async function runMonitorNow(
   monitor: typeof monitors.$inferSelect,
   userId: string,
 ): Promise<boolean> {
-  return runMonitorForUser(monitor, userId)
+  if (await isSpaceLocked(monitor.spaceId)) return false
+  trackedRun(monitor, userId).catch(e => log.error(`[monitor] run failed for monitor=${monitor.id} user=${userId}:`, e))
+  return true
+}
+
+// In memory: the server is a single process (README "Hard requirements"), and a restart ends its runs.
+const activeRuns = new Map<string, Promise<boolean>>()
+const failedRuns = new Set<string>()
+const runKey = (monitorId: string, userId: string) => `${monitorId}:${userId}`
+
+/** Whether a run is under way for this user, and whether the latest one since startup failed. */
+export function monitorRunState(monitorId: string, userId: string): { running: boolean; runFailed: boolean } {
+  const key = runKey(monitorId, userId)
+  return { running: activeRuns.has(key), runFailed: failedRuns.has(key) }
+}
+
+/** Runs the monitor, or joins the run already under way for this user. */
+function trackedRun(monitor: typeof monitors.$inferSelect, userId: string): Promise<boolean> {
+  const key = runKey(monitor.id, userId)
+  const active = activeRuns.get(key)
+  if (active) return active
+  failedRuns.delete(key)
+  const run = runMonitorForUser(monitor, userId)
+    .catch(e => { failedRuns.add(key); throw e })
+    .finally(() => activeRuns.delete(key))
+  activeRuns.set(key, run)
+  return run
 }
 
 /** False when skipped because the monitor's space is locked. */

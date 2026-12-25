@@ -300,7 +300,9 @@ function HighlightedText({ text, query }: { text: string; query: string }) {
   )}</>
 }
 
-function MessageItem({ msg, isFirst, defaultCollapsed, isMatch, isActive, searchQuery, noteTitle, onOpenResource, sessionId, onTogglePin, onDeleteTurn, onNotesChanged, keptInFull, feedbackEnabled }: { msg: Message; isFirst?: boolean; defaultCollapsed?: boolean; isMatch?: boolean; isActive?: boolean; searchQuery?: string; noteTitle?: string; onOpenResource?: (id: string) => void; sessionId?: string; onTogglePin?: () => void; onDeleteTurn?: () => void; onNotesChanged?: () => void; keptInFull?: boolean; feedbackEnabled?: boolean }) {
+/** Memoized: a streaming answer re-renders the list every frame, and an item parses its markdown on each
+ *  render. Its props must therefore keep their identity between frames. */
+const MessageItem = memo(function MessageItem({ msg, index, isFirst, defaultCollapsed, isMatch, isActive, searchQuery, noteTitle, onOpenResource, sessionId, onTogglePin, onDeleteTurn, onNotesChanged, keptInFull, feedbackEnabled }: { msg: Message; index: number; isFirst?: boolean; defaultCollapsed?: boolean; isMatch?: boolean; isActive?: boolean; searchQuery?: string; noteTitle?: string; onOpenResource?: (id: string) => void; sessionId?: string; onTogglePin?: (index: number) => void; onDeleteTurn?: (index: number) => void; onNotesChanged?: () => void; keptInFull?: boolean; feedbackEnabled?: boolean }) {
   const t = useT()
   const confirm = useConfirm()
   const [highlighted, setHighlighted] = useState<string | null>(null)
@@ -396,7 +398,7 @@ function MessageItem({ msg, isFirst, defaultCollapsed, isMatch, isActive, search
                 )}
                 {noteSaved && <span className="text-[11px] text-green-400">{t('note.savedFromAnswer')}</span>}
                 {canRate && <FeedbackButtons state={feedback} />}
-                {onTogglePin && <PinButton pinned={msg.pinned} keptInFull={keptInFull} onToggle={onTogglePin} />}
+                {onTogglePin && <PinButton pinned={msg.pinned} keptInFull={keptInFull} onToggle={() => onTogglePin(index)} />}
                 <CopyButton text={() => answerAsNoteBody(msg, t('note.sources'))} />
                 <button
                   onClick={() => setSavingNote(true)}
@@ -461,7 +463,7 @@ function MessageItem({ msg, isFirst, defaultCollapsed, isMatch, isActive, search
               <div className="flex justify-end gap-3 mt-1 whitespace-normal">
                 {onDeleteTurn && (
                   <button
-                    onClick={async () => { if (await confirm({ message: t('message.deleteTurnConfirm'), confirmLabel: t('common.delete'), danger: true })) onDeleteTurn() }}
+                    onClick={async () => { if (await confirm({ message: t('message.deleteTurnConfirm'), confirmLabel: t('common.delete'), danger: true })) onDeleteTurn(index) }}
                     title={t('message.deleteTurn')}
                     aria-label={t('message.deleteTurn')}
                     className="p-1 -m-0.5 rounded text-blue-300 hover:text-gray-50 opacity-60 hover:opacity-100 transition-colors"
@@ -469,7 +471,7 @@ function MessageItem({ msg, isFirst, defaultCollapsed, isMatch, isActive, search
                     <Trash2 size={13} />
                   </button>
                 )}
-                {onTogglePin && <PinButton pinned={msg.pinned} keptInFull={keptInFull} onToggle={onTogglePin} onBlue />}
+                {onTogglePin && <PinButton pinned={msg.pinned} keptInFull={keptInFull} onToggle={() => onTogglePin(index)} onBlue />}
               </div>
             )}
           </>
@@ -480,7 +482,7 @@ function MessageItem({ msg, isFirst, defaultCollapsed, isMatch, isActive, search
       )}
     </div>
   )
-}
+})
 
 /** A starting title for a note saved from an answer: the question that produced it, trimmed.
  *
@@ -504,6 +506,11 @@ export const MessageList = memo(function MessageList({ messages, streaming, stre
   const t = useT()
   const stylePrompt = t('collection.stylePrompt')
   const msgRefs = useRef<Map<number, HTMLDivElement>>(new Map())
+  // The parent recreates these on every render; items get stable callbacks that call the latest ones.
+  const actions = useRef({ onTogglePin, onDeleteTurn })
+  actions.current = { onTogglePin, onDeleteTurn }
+  const pinAt = useCallback((i: number) => actions.current.onTogglePin?.(i), [])
+  const deleteAt = useCallback((i: number) => actions.current.onDeleteTurn?.(i), [])
   const matchSet = useMemo(() => new Set(searchMatchIndices ?? []), [searchMatchIndices])
 
   // Once per id: after the chat loads, centre the message and outline it briefly. Delayed so it
@@ -540,6 +547,7 @@ export const MessageList = memo(function MessageList({ messages, streaming, stre
           )}
           <MessageItem
             msg={msg}
+            index={i}
             isFirst={i === 0}
             defaultCollapsed={i === 0 && !!collapseFirstQuestion}
             isMatch={matchSet.has(i)}
@@ -548,8 +556,8 @@ export const MessageList = memo(function MessageList({ messages, streaming, stre
             noteTitle={styleNoteTitle && messages[i - 1]?.content.trim() === stylePrompt ? styleNoteTitle : noteTitleFor(messages, i)}
             onOpenResource={onOpenResource}
             sessionId={sessionId}
-            onTogglePin={onTogglePin ? () => onTogglePin(i) : undefined}
-            onDeleteTurn={onDeleteTurn ? () => onDeleteTurn(i) : undefined}
+            onTogglePin={onTogglePin ? pinAt : undefined}
+            onDeleteTurn={onDeleteTurn ? deleteAt : undefined}
             onNotesChanged={onNotesChanged}
             keptInFull={!!context && i < context.cut}
             feedbackEnabled={feedbackEnabled}

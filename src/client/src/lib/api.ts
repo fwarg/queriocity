@@ -1098,6 +1098,10 @@ export interface Monitor {
   lastRunAt?: number
   createdAt: number
   subscribed?: boolean
+  /** A run is under way for this user. */
+  running?: boolean
+  /** The latest run failed (since the server started). */
+  runFailed?: boolean
 }
 
 export interface MonitorRun {
@@ -1123,6 +1127,7 @@ export async function deleteMonitor(id: string): Promise<void> {
   await send(`${BASE}/monitors/${id}`, 'Could not delete the monitor', { method: 'DELETE' })
 }
 
+/** Starts a run and returns at once; `fetchMonitors` tells when it has finished. */
 export async function triggerMonitorRun(id: string): Promise<void> {
   await send(`${BASE}/monitors/${id}/run`, 'Run failed', { method: 'POST' })
 }

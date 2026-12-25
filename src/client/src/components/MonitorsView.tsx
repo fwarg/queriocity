@@ -21,6 +21,9 @@ const MODE_LABEL_KEYS: Record<FocusMode, TranslationKey> = {
   image: 'mode.image',
 }
 
+/** How often the list is reloaded while a run is under way. */
+const RUN_POLL_MS = 5000
+
 interface Props {
   spaces: Space[]
   isAdmin: boolean
@@ -63,7 +66,7 @@ interface MonitorCardProps {
   monitor: Monitor
   onEdit: (m: Monitor) => void
   onDelete: (id: string) => void
-  onRun: (m: Monitor) => void
+  onRun: (m: Monitor) => Promise<void>
   onOpenSession: (sessionId: string, title: string) => void
   isGlobalCard?: boolean
   onUnsubscribe?: (id: string) => void
@@ -74,7 +77,9 @@ function MonitorCard({ monitor, onEdit, onDelete, onRun, onOpenSession, isGlobal
   const [expanded, setExpanded] = useState(false)
   const [runs, setRuns] = useState<MonitorRun[]>([])
   const [loadingRuns, setLoadingRuns] = useState(false)
-  const [running, setRunning] = useState(false)
+  const [starting, setStarting] = useState(false)
+  const running = starting || !!monitor.running
+  const startedHere = useRef(false)
   const [runError, setRunError] = useState('')
 
   // A newer run (from the schedule, seen on refetch) makes the loaded list stale.
@@ -86,6 +91,16 @@ function MonitorCard({ monitor, onEdit, onDelete, onRun, onOpenSession, isGlobal
     else setRuns([])
   }, [monitor.id, lastRunAt])
 
+  useEffect(() => {
+    if (monitor.running) return
+    if (monitor.runFailed) setRunError(t('monitor.runFailed'))
+    else if (startedHere.current) {
+      setExpanded(true)
+      fetchMonitorRuns(monitor.id).then(setRuns).catch(() => {})
+    }
+    startedHere.current = false
+  }, [monitor.id, monitor.running, monitor.runFailed, t])
+
   async function toggleExpand() {
     if (!expanded && runs.length === 0) {
       setLoadingRuns(true)
@@ -95,18 +110,15 @@ function MonitorCard({ monitor, onEdit, onDelete, onRun, onOpenSession, isGlobal
   }
 
   async function handleRun() {
-    setRunning(true)
+    setStarting(true)
     setRunError('')
     try {
       await onRun(monitor)
-      // Reload runs after successful run
-      const updated = await fetchMonitorRuns(monitor.id)
-      setRuns(updated)
-      setExpanded(true)
+      startedHere.current = true
     } catch (err) {
       setRunError(errorMessage(t, err, t('monitor.actionFailed')))
     } finally {
-      setRunning(false)
+      setStarting(false)
     }
   }
 
@@ -145,8 +157,8 @@ function MonitorCard({ monitor, onEdit, onDelete, onRun, onOpenSession, isGlobal
             onClick={handleRun}
             disabled={running}
             className="p-1.5 rounded shrink-0 text-gray-600 hover:text-green-400 disabled:opacity-40 transition-colors"
-            aria-label={t('monitor.runNow')}
-            title={t('monitor.runNow')}
+            aria-label={t(running ? 'monitor.running' : 'monitor.runNow')}
+            title={t(running ? 'monitor.running' : 'monitor.runNow')}
           >
             {running ? <span className="text-xs">…</span> : <Play size={14} />}
           </button>
@@ -226,6 +238,13 @@ export function MonitorsView({ spaces, isAdmin, timezone, onOpenSession, onCount
     return () => { document.removeEventListener('visibilitychange', reload); window.removeEventListener('focus', reload) }
   }, [])
 
+  const anyRunning = monitors.some(m => m.running)
+  useEffect(() => {
+    if (!anyRunning) return
+    const timer = setInterval(() => { fetchMonitors().then(setMonitors).catch(() => {}) }, RUN_POLL_MS)
+    return () => clearInterval(timer)
+  }, [anyRunning])
+
   useEffect(() => { onCountChange?.(monitors.length) }, [monitors.length, onCountChange])
 
   useEffect(() => {
@@ -275,9 +294,9 @@ export function MonitorsView({ spaces, isAdmin, timezone, onOpenSession, onCount
   }
 
   async function handleRun(monitor: Monitor) {
-    // Not guarded: the card that started the run reports its own failure.
+    // Not guarded: the card reports why its run could not start.
     await triggerMonitorRun(monitor.id)
-    setMonitors(prev => prev.map(m => m.id === monitor.id ? { ...m, lastRunAt: Math.floor(Date.now() / 1000) } : m))
+    setMonitors(prev => prev.map(m => m.id === monitor.id ? { ...m, running: true, runFailed: false } : m))
   }
 
   async function handleSubscribe(id: string) {
