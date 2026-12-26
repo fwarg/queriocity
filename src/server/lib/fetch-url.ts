@@ -1,5 +1,4 @@
 import { chromium, type Browser, type BrowserContext } from 'playwright'
-import { fetch as undiciFetch, ProxyAgent } from 'undici'
 import { YoutubeTranscript } from 'youtube-transcript'
 import { generateText } from 'ai'
 import { getSmallModel, SMALL_MODEL_INPUT_CHARS, CHARS_PER_TOKEN } from './llm.ts'
@@ -20,7 +19,19 @@ const MAX_REDIRECTS = 5
 // double this before the model is told the fetch failed.
 const FETCH_TIMEOUT_MS = config.fetchTimeoutMs
 const PROXY_URL = config.fetchProxyUrl
-const proxyAgent = PROXY_URL ? new ProxyAgent(PROXY_URL) : undefined
+
+/** Bun's `proxy` fetch option for FETCH_PROXY_URL. Throws for a proxy Bun's fetch cannot use (SOCKS), so
+ *  the caller falls back to Playwright, which can, instead of connecting directly.
+ *  Not undici's ProxyAgent: under Bun that is an empty stub, and the request bypasses the proxy. */
+export function proxyOption(proxyUrl: string | undefined): { proxy?: string } {
+  if (!proxyUrl) return {}
+  if (/^https?:/i.test(proxyUrl)) return { proxy: proxyUrl }
+  throw new Error('static fetch supports only http(s) proxies')
+}
+
+const proxiedFetch = (async (input: string | URL | Request, init?: RequestInit) =>
+  fetch(input, { ...init, ...proxyOption(PROXY_URL) })) as typeof fetch
+
 const CACHE_TTL_MS = 5 * 60 * 1000
 /** A fetched page's text, or why there is none. `error` is worded for the model, which is handed it
  *  as a failed fetch_url result. A type rather than a sentinel string: page text beginning with
@@ -78,8 +89,7 @@ async function readCapped(res: { body: ReadableStream<Uint8Array> | null; text: 
 async function fetchStatic(url: string): Promise<string> {
   let current = url
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const res = await undiciFetch(current, {
-      dispatcher: proxyAgent,
+    const res = await proxiedFetch(current, {
       redirect: 'manual',
       headers: {
         'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -96,7 +106,7 @@ async function fetchStatic(url: string): Promise<string> {
       continue
     }
     if (!res.ok) throw new HttpError(res.status)
-    return stripHtml(await readCapped(res as unknown as { body: ReadableStream<Uint8Array> | null; text: () => Promise<string> }))
+    return stripHtml(await readCapped(res))
   }
   throw new Error(`too many redirects (>${MAX_REDIRECTS})`)
 }
@@ -248,7 +258,7 @@ export async function fetchUrl(url: string): Promise<FetchedPage> {
   const videoId = extractYoutubeVideoId(url)
   if (videoId) {
     try {
-      const segments = await YoutubeTranscript.fetchTranscript(videoId)
+      const segments = await YoutubeTranscript.fetchTranscript(videoId, { fetch: proxiedFetch })
       const text = segments.map(s => s.text).join(' ').replace(/\s+/g, ' ').trim()
       const result = text.slice(0, MAX_CHARS)
       log.debug(`  [fetch-url] youtube transcript ${videoId} — ${result.length}${text.length > MAX_CHARS ? ` chars (truncated from ${text.length})` : ' chars'} in ${(performance.now() - start).toFixed(0)}ms`)
@@ -281,7 +291,7 @@ export async function fetchUrl(url: string): Promise<FetchedPage> {
       log.warn(`  [fetch-url] blocked redirect from ${url} — ${err.message}`)
       return failed(url, err)
     }
-    if (err instanceof HttpError && proxyAgent) {
+    if (err instanceof HttpError && PROXY_URL) {
       // With a proxy (Tor), HTTP errors mean the exit node is blocked — Playwright would also fail or timeout
       log.debug(`  [fetch-url] HTTP ${err.status} via proxy — skipping Playwright`)
       return cache(failed(url, `HTTP ${err.status}`))

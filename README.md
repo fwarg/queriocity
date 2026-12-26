@@ -699,7 +699,7 @@ There are two ways page content reaches the model, and they share the same fetch
 - **Blocked targets** — fetches are restricted to `http`/`https`, and the hostname is resolved and rejected if it points at a loopback, private (RFC1918/CGNAT), link-local (including the `169.254.169.254` cloud-metadata address) or otherwise internal address. The check runs on the original URL *and* on every redirect hop, so a public URL cannot bounce a fetch onto your LAN. This matters because the model can be talked into fetching a link it read in a page or a search result — without the guard, a planted URL reaches your Ollama, SearXNG or LiteLLM instance. A refusal comes back to the model as `Error fetching <url>: <reason>`. To fetch internal pages deliberately (an intranet wiki, say), set `FETCH_ALLOW_PRIVATE_HOSTS=true`; a warning is logged at startup while it is on.
 - **Timeout** — each attempt is capped at `FETCH_TIMEOUT_MS` (default 10 s), applied separately to the static fetch and to the Playwright render, so an unreachable page costs at most roughly double that before the model is told it failed.
 - **Cache** — fetched URLs are cached for 5 minutes so the model does not re-fetch during the same session.
-- **Privacy** — by default requests originate from the server's IP. Set `FETCH_PROXY_URL` to route all fetches through an HTTP or SOCKS5 proxy (e.g. [Privoxy](https://www.privoxy.org/) → Tor).
+- **Privacy** — by default requests originate from the server's IP. Set `FETCH_PROXY_URL` to route all fetches through an HTTP or SOCKS5 proxy (e.g. [Privoxy](https://www.privoxy.org/) → Tor). Prefer an HTTP proxy: with SOCKS5 every page is loaded in Chromium, which is slower, and YouTube transcripts are not available. Hostnames are still looked up locally first, for the *Blocked targets* check.
 
 ---
 
@@ -2339,7 +2339,6 @@ All direct runtime dependencies use **MIT** or **Apache 2.0** licenses.
 | `drizzle-orm`         | Apache 2.0 | Type-safe SQLite ORM                  |
 | `sqlite-vec`          | MIT        | Vector similarity search in SQLite    |
 | `playwright`          | Apache 2.0 | Headless browser for JS-rendered pages |
-| `undici`              | MIT        | HTTP client with proxy agent support  |
 | `youtube-transcript`  | MIT        | YouTube video transcript fetching     |
 | `pdf-parse`           | MIT        | PDF text extraction                   |
 | `tesseract.js`        | Apache 2.0 | OCR for image attachments             |

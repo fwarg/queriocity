@@ -33,7 +33,7 @@ for (const r of FEED_CATALOG) {
 
 function extractTag(block: string, tag: string): string | null {
   // CDATA form
-  let re = new RegExp(`<${tag}(?:\\s[^>]*)?><!\\[CDATA\\[([\\s\\S]*?)\\]\\]><\\/${tag}>`, 'i')
+  let re = new RegExp(`<${tag}(?:\\s[^>]*)?>\\s*<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>\\s*<\\/${tag}>`, 'i')
   let m = block.match(re)
   if (m) return m[1].trim()
   // Plain content
@@ -96,7 +96,7 @@ async function fetchFeedItems(source: FeedSource, region: string, maxItems: numb
         extractAttrHref(block, 'link') ||
         extractTag(block, 'guid')?.trim() ||
         ''
-      )
+      ).replace(/&amp;/g, '&')
 
       const rawContent =
         extractTag(block, 'content:encoded') ||
