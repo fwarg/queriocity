@@ -5,6 +5,13 @@ import { log } from './log.ts'
 const MAX_CONTENT_CHARS = 800
 const MAX_ITEMS_PER_FEED = 10
 const FETCH_TIMEOUT_MS = 10_000
+const DAY_MS = 86_400_000
+const MIN_MAX_AGE_DAYS = 3
+
+/** How old an article may be for a monitor on this interval: everything since the last run, with a
+ *  day to spare, and never under three days, so weekends and slow feeds still have something. */
+export const maxArticleAgeDays = (intervalMinutes: number): number =>
+  Math.max(MIN_MAX_AGE_DAYS, intervalMinutes / 1440 + 1)
 
 export interface FeedSource {
   name: string
@@ -73,7 +80,25 @@ function splitItems(xml: string): string[] {
   return items
 }
 
-async function fetchFeedItems(source: FeedSource, region: string, maxItems: number, maxContentChars: number): Promise<SearchResult[]> {
+/** When an item was published, in ms; null when it gives no readable date. */
+function publishedAt(block: string): number | null {
+  for (const tag of ['pubDate', 'published', 'dc:date', 'updated']) {
+    const time = Date.parse(extractTag(block, tag) ?? '')
+    if (!Number.isNaN(time)) return time
+  }
+  return null
+}
+
+/** The items published since `cutoff`. An undated item counts as being as old as the feed's newest
+ *  dated one: abandoned feeds stay online for years, some with a few undated items among the old.
+ *  A feed that dates nothing is kept whole, as there is no telling. */
+function recentItems(blocks: string[], cutoff: number): string[] {
+  const dates = blocks.map(publishedAt)
+  const newest = dates.reduce<number | null>((a, d) => (d !== null && (a === null || d > a) ? d : a), null)
+  return blocks.filter((_, i) => (dates[i] ?? newest ?? Infinity) >= cutoff)
+}
+
+async function fetchFeedItems(source: FeedSource, region: string, maxItems: number, maxContentChars: number, cutoff: number): Promise<SearchResult[]> {
   try {
     const res = await fetch(source.rss, {
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
@@ -84,7 +109,10 @@ async function fetchFeedItems(source: FeedSource, region: string, maxItems: numb
       return []
     }
     const xml = await res.text()
-    const blocks = splitItems(xml).slice(0, maxItems)
+    const all = splitItems(xml)
+    const recent = recentItems(all, cutoff)
+    if (all.length > 0 && recent.length === 0) log.warn(`  [rss] ${source.name}: no recent articles — all ${all.length} are too old`)
+    const blocks = recent.slice(0, maxItems)
     const results: SearchResult[] = []
 
     for (const block of blocks) {
@@ -120,17 +148,18 @@ async function fetchFeedItems(source: FeedSource, region: string, maxItems: numb
   }
 }
 
-export async function fetchSelectedFeeds(sourceNames: string[], charsBudget = 50_000): Promise<SearchResult[]> {
+export async function fetchSelectedFeeds(sourceNames: string[], charsBudget = 50_000, maxAgeDays = MIN_MAX_AGE_DAYS): Promise<SearchResult[]> {
   const n = sourceNames.length
   const charsPerSource = charsBudget / n
   const itemsPerFeed = Math.min(MAX_ITEMS_PER_FEED, Math.max(1, Math.round(charsPerSource / MAX_CONTENT_CHARS)))
   const contentChars = Math.min(MAX_CONTENT_CHARS, Math.max(200, Math.floor(charsPerSource / itemsPerFeed)))
   log.debug(`  [rss] fetching ${n} sources: up to ${itemsPerFeed} items each, ${contentChars} chars/item (budget=${charsBudget})`)
 
+  const cutoff = Date.now() - maxAgeDays * DAY_MS
   const tasks = sourceNames.map(name => {
     const entry = sourceByName.get(name)
     if (!entry) return Promise.resolve<SearchResult[]>([])
-    return fetchFeedItems(entry.source, entry.region, itemsPerFeed, contentChars)
+    return fetchFeedItems(entry.source, entry.region, itemsPerFeed, contentChars, cutoff)
   })
   const batches = await Promise.all(tasks)
   // Every feed's newest item first, then every feed's second: a later cut to fit the context

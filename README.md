@@ -1432,6 +1432,8 @@ When news sources are selected:
 - Each article carries metadata (source name, topic, type, ownership, region) which the model can reference in its output
 - The prompt textarea shows a suggested starter prompt; click **↑ Use suggested prompt** to pre-fill it
 - The total volume of feed content is bounded by the **RSS feed character budget** (Admin > System settings); items per feed and content length per item scale automatically to stay within that budget
+- Articles older than 3 days are skipped, or older than the monitor's interval plus a day when that is longer. Feeds that give no dates are used as they are; a feed whose articles are all too old is named in the server log
+- If the articles still exceed what fits in the chat model's context window (`CONTEXT_TOKEN_LIMIT`), each feed's oldest are left out first
 
 The news feed catalog is defined in `docker/data/global_news_rss_feeds.json`. Edit that file and rebuild the Docker image to add, remove, or update sources.
 

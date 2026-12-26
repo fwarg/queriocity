@@ -2,7 +2,7 @@ import { db, monitors, monitorSubscriptions, monitorRuns, chatSessions, messages
 import { eq, and, lte, desc, count } from 'drizzle-orm'
 import { randomUUID } from 'crypto'
 import { executeChatAndSave } from './chat-executor.ts'
-import { fetchSelectedFeeds } from './rss.ts'
+import { fetchSelectedFeeds, maxArticleAgeDays } from './rss.ts'
 import { isSpaceLocked } from './space-lock.ts'
 import type { SearchResult } from './search/index.ts'
 import { log } from './log.ts'
@@ -155,7 +155,7 @@ async function runMonitorForUser(
     if (selectedNames.length > 0) {
       log.info(`  [monitor] fetching ${selectedNames.length} RSS feeds`)
       const charsBudget = await getNumberSetting('rss_feed_chars_budget', 50000)
-      feedItems = await fetchSelectedFeeds(selectedNames, charsBudget)
+      feedItems = await fetchSelectedFeeds(selectedNames, charsBudget, maxArticleAgeDays(monitor.intervalMinutes))
       log.info(`  [monitor] got ${feedItems.length} feed items total`)
     }
   }
