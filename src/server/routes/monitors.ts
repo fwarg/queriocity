@@ -10,6 +10,8 @@ import { runMonitorNow, monitorRunState, computeNextRunAt } from '../lib/monitor
 import { COLLECTION_HOLDS_NO_CHATS, isCollection, ownsSpace } from '../lib/ownership.ts'
 import { isSpaceLocked } from '../lib/space-lock.ts'
 import { MONITOR_MODES } from '../lib/chat-executor.ts'
+import { monitorMayUse } from '../lib/cloud-models.ts'
+import { CATALOGUE_ID_RE } from '../../shared/llm-catalogue.ts'
 import { epochSeconds } from '../lib/epoch.ts'
 
 export const monitorsRouter = new Hono<AppEnv>()
@@ -27,7 +29,10 @@ const monitorBody = z.object({
   spaceId: z.string().nullable().optional(),
   enabled: z.boolean().default(true),
   feedSources: z.array(z.string()).nullable().optional(),
+  modelId: z.string().regex(CATALOGUE_ID_RE).nullable().optional(),
 })
+
+const MODEL_REFUSED = { error: 'That model cannot be used for this monitor.', code: 'monitor_model_refused' }
 
 /** Absent rather than null in the JSON, which is what the client's optional fields expect. */
 const toUnix = (d: Date | null | undefined): number | undefined => epochSeconds(d) ?? undefined
@@ -43,6 +48,7 @@ function serializeMonitor(m: typeof monitors.$inferSelect, subscribed?: boolean)
     preferredHour: m.preferredHour ?? null,
     timezone: m.timezone ?? null,
     feedSources: m.feedSources ? JSON.parse(m.feedSources) as string[] : null,
+    modelId: m.modelId,
     isGlobal: m.isGlobal,
     spaceId: m.spaceId,
     enabled: m.enabled,
@@ -68,6 +74,7 @@ monitorsRouter.post('/global', zValidator('json', monitorBody), async (c) => {
   if (c.get('userRole') !== 'admin') return c.json({ error: 'Forbidden' }, 403)
 
   const body = c.req.valid('json')
+  if (body.modelId && !await monitorMayUse(body.modelId, 'global')) return c.json(MODEL_REFUSED, 400)
   const now = new Date()
   const id = randomUUID()
   const nextRunAt = computeNextRunAt(body.intervalMinutes, body.preferredHour, body.timezone ?? null, now, true)
@@ -83,6 +90,7 @@ monitorsRouter.post('/global', zValidator('json', monitorBody), async (c) => {
     preferredHour: body.preferredHour ?? null,
     timezone: body.timezone ?? null,
     feedSources: body.feedSources?.length ? JSON.stringify(body.feedSources) : null,
+    modelId: body.modelId ?? null,
     isGlobal: true,
     spaceId: null,
     enabled: body.enabled,
@@ -106,6 +114,7 @@ monitorsRouter.patch('/global/:id', zValidator('json', monitorBody.partial()), a
   const monitor = await db.select().from(monitors)
     .where(and(eq(monitors.id, id), eq(monitors.isGlobal, true))).get()
   if (!monitor) return c.json({ error: 'Not found' }, 404)
+  if (body.modelId && body.modelId !== monitor.modelId && !await monitorMayUse(body.modelId, 'global')) return c.json(MODEL_REFUSED, 400)
 
   const now = new Date()
   const newInterval = body.intervalMinutes ?? monitor.intervalMinutes
@@ -177,6 +186,7 @@ monitorsRouter.post('/', zValidator('json', monitorBody), async (c) => {
   if (body.spaceId && await isSpaceLocked(body.spaceId)) {
     return c.json({ error: 'Monitors cannot be assigned to a locked space — they run web searches on a schedule.' }, 409)
   }
+  if (body.modelId && !await monitorMayUse(body.modelId, { userId })) return c.json(MODEL_REFUSED, 400)
   const now = new Date()
   const id = randomUUID()
   const userRow = await db.select({ settings: users.settings }).from(users).where(eq(users.id, userId)).get()
@@ -194,6 +204,7 @@ monitorsRouter.post('/', zValidator('json', monitorBody), async (c) => {
     preferredHour: body.preferredHour ?? null,
     timezone: tz,
     feedSources: body.feedSources?.length ? JSON.stringify(body.feedSources) : null,
+    modelId: body.modelId ?? null,
     isGlobal: false,
     spaceId: body.spaceId ?? null,
     enabled: body.enabled,
@@ -224,6 +235,8 @@ monitorsRouter.patch('/:id', zValidator('json', monitorBody.partial()), async (c
   if (body.spaceId && await isSpaceLocked(body.spaceId)) {
     return c.json({ error: 'Monitors cannot be assigned to a locked space — they run web searches on a schedule.' }, 409)
   }
+  // An unchanged model is not checked again: a spent budget must not block other edits.
+  if (body.modelId && body.modelId !== monitor.modelId && !await monitorMayUse(body.modelId, { userId })) return c.json(MODEL_REFUSED, 400)
 
   const now = new Date()
   const newInterval = body.intervalMinutes ?? monitor.intervalMinutes

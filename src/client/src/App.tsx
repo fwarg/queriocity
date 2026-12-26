@@ -33,6 +33,7 @@ import {
 import type { Resource, Space, SpaceKind, CustomTemplate } from './lib/api.ts'
 import { useChat, type ReportedChat } from './hooks/useChat.ts'
 import { listChat } from './hooks/chat-flow.ts'
+import { useCloudConsent } from './hooks/useCloudConsent.ts'
 import { useModelPicker } from './hooks/useModelPicker.ts'
 import { useChatSearch } from './hooks/useChatSearch.ts'
 import { useChatHistory, type Session } from './hooks/useChatHistory.ts'
@@ -168,19 +169,19 @@ export default function App() {
   const loadSeq = useRef(0)
   /** Chats listed while still answering their first question, under a stand-in title. */
   const provisionalChats = useRef(new Set<string>())
+  const cloudConsent = useCloudConsent(currentUser?.settings?.cloudAcknowledged === true, async () => {
+    if (!currentUser) return
+    const settings = { ...currentUser.settings, cloudAcknowledged: true }
+    // Persisting is best-effort: a failed save only means the notice is shown again next session.
+    await updateSettings(settings).catch(() => {})
+    setCurrentUser({ ...currentUser, settings })
+  })
   const modelPicker = useModelPicker({
     focusMode,
     locked: turnLocked,
     enabled: !!currentUser,
     useThinking: currentUser?.settings?.useThinking === true,
-    cloudAcknowledged: currentUser?.settings?.cloudAcknowledged === true,
-    onAcknowledge: async () => {
-      if (!currentUser) return
-      const settings = { ...currentUser.settings, cloudAcknowledged: true }
-      // Persisting is best-effort: a failed save only means the notice is shown again next session.
-      await updateSettings(settings).catch(() => {})
-      setCurrentUser({ ...currentUser, settings })
-    },
+    cloudConsent,
   })
 
   const { messages, setMessages, context, setContext, togglePin, deleteTurn, streaming, streamingThinking, status, setStatus, answerTime, failure, busy, submit, regenerate, cancel, reset, openChat, forgetChat, stopAllRuns, related, setRelated, steps, runStartedAt, approval, decideApproval, canRetry } = useChat({
@@ -697,6 +698,7 @@ export default function App() {
             spaceIsLocked={spaceIsLocked}
             isAdmin={currentUser?.role === 'admin'}
             timezone={currentUser?.settings?.timezone ?? ''}
+            cloudConsent={cloudConsent}
             spacePickerOpen={spacePickerOpen}
             onSpacePickerChange={setSpacePickerOpen}
             onOpenChat={(id, title) => loadSession(id, title)}
@@ -933,6 +935,7 @@ export default function App() {
               modelId={modelPicker.picked}
               defaultModel={modelPicker.defaultModel}
               onModelChange={modelPicker.choose}
+              attachmentMaxChars={modelPicker.attachmentMaxChars}
             />
           </>
         )}

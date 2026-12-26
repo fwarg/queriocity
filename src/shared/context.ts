@@ -31,6 +31,15 @@ export const hasAttachment = (content: string) => /\n\n---\n\[/.test(content)
 export const COLLECTION_MODES = ['auto', 'excerpts', 'whole', 'explore'] as const
 export type CollectionMode = typeof COLLECTION_MODES[number]
 
+/** `content` with each attachment (as the composer appends them) cut to `max` characters, `note` marking the cut. */
+export function limitAttachments(content: string, max: number, note: string): string {
+  const [text, ...attachments] = content.split(/(?=\n\n---\n\[)/)
+  return text + attachments.map(a => {
+    const bodyAt = a.indexOf('\n', '\n\n---\n['.length) + 1
+    return bodyAt && a.length - bodyAt > max ? a.slice(0, bodyAt + max) + note : a
+  }).join('')
+}
+
 /** A message's own text, and the attachments the composer appended to it (each `\n\n---\n[name]\n…`). */
 export function splitAttachments(content: string): { text: string; attachments: string } {
   const at = content.search(/\n\n---\n\[/)

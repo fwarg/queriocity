@@ -4,7 +4,10 @@ import '../lib/test-support/test-env.ts'
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
 import { Hono } from 'hono'
 import { eq } from 'drizzle-orm'
-import { db, spaces, monitors } from '../lib/db.ts'
+import { db, spaces, monitors, messages, users, setAppSetting } from '../lib/db.ts'
+import { CATALOGUE_SETTING, saveCatalogue } from '../lib/llm-catalogue.ts'
+import { setLlmAccess, userSpend, recordLlmUsage } from '../lib/llm-usage.ts'
+import type { CloudModel, CloudProvider } from '../../shared/llm-catalogue.ts'
 import { monitorsRouter } from './monitors.ts'
 import { seedUser, sendAs, type Send } from '../lib/test-support/test-user.ts'
 import { envOverride } from '../lib/test-support/env-override.ts'
@@ -149,5 +152,71 @@ describe('"Run now"', () => {
     const res = await owner('POST', `/monitors/${id}/run`)
     expect(res.status).toBe(409)
     expect((await res.json()).code).toBe('monitor_space_locked')
+  })
+})
+
+describe('a monitor\'s model', () => {
+  let picked: ReturnType<typeof startFakeOpenAI>
+  let restoreKey: () => void
+  beforeAll(async () => {
+    picked = startFakeOpenAI([{ text: ['Picked news.'], usage: { prompt_tokens: 1000, completion_tokens: 100 } }])
+    restoreKey = envOverride({ MONTEST_API_KEY: 'k' })
+    const provider = (id: string, kind: CloudProvider['kind']): CloudProvider =>
+      ({ id, label: id, kind, baseURL: picked.baseURL, apiKeyEnv: 'MONTEST_API_KEY', currency: 'EUR', monthlyCap: 0, enabled: true })
+    const entry = (id: string, providerId: string, role: CloudModel['role'] = 'chat'): CloudModel =>
+      ({ id, providerId, model: `${id}-name`, label: id, role, contextTokens: 32768, maxOutputTokens: 2000, priceIn: 1, priceOut: 1, enabled: true })
+    await saveCatalogue({
+      providers: [provider('mon-cloud', 'cloud'), provider('mon-lan', 'local')],
+      models: [entry('sky', 'mon-cloud'), entry('big', 'mon-lan'), entry('thinker', 'mon-lan', 'thinking')],
+    })
+    setLlmAccess('mon-owner', { cloudEnabled: true, budgets: { 'mon-cloud': 1, 'mon-lan': 0 } })
+    await db.update(users).set({ settings: JSON.stringify({ cloudAcknowledged: true }) }).where(eq(users.id, 'mon-owner'))
+  })
+  afterAll(async () => { picked.stop(); restoreKey(); await setAppSetting(CATALOGUE_SETTING, '') })
+
+  /** Runs a monitor to the end and returns the model stored with its answer. */
+  async function runToEnd(send: Send, id: string) {
+    const runs = async () => (await (await send('GET', `/monitors/${id}/runs`)).json()) as Array<{ sessionId: string }>
+    const earlier = new Set((await runs()).map(r => r.sessionId))
+    expect((await send('POST', `/monitors/${id}/run`)).status).toBe(202)
+    while ((await listed(send, id))?.running) await Bun.sleep(10)
+    // Told apart by id: two runs within a second share a timestamp.
+    const run = (await runs()).find(r => !earlier.has(r.sessionId))!
+    const rows = await db.select().from(messages).where(eq(messages.sessionId, run.sessionId)).all()
+    return JSON.parse(rows.find(r => r.role === 'assistant')!.model!) as Record<string, unknown>
+  }
+
+  test('may be one its owner can pick, not one they cannot, and not a thinking model', async () => {
+    const { id } = await created(owner, '/monitors', { modelId: 'sky' })
+    expect((await listed(owner, id))?.modelId).toBe('sky')
+    for (const [send, modelId] of [[other, 'sky'], [owner, 'thinker'], [owner, 'gone']] as const) {
+      expect((await send('POST', '/monitors', { ...BODY, modelId })).status).toBe(400)
+    }
+    expect((await owner('PATCH', `/monitors/${id}`, { modelId: 'gone' })).status).toBe(400)
+    expect((await owner('PATCH', `/monitors/${id}`, { modelId: null })).status).toBe(200)
+    expect((await stored(id))?.modelId).toBeNull()
+  })
+
+  test('answers the run on its owner\'s budget; once that is spent the default answers and says why', async () => {
+    const { id } = await created(owner, '/monitors', { modelId: 'sky' })
+    expect(await runToEnd(owner, id)).toMatchObject({ id: 'sky', kind: 'cloud', currency: 'EUR' })
+    expect(userSpend('mon-owner', 'mon-cloud')).toBeCloseTo(0.0011)
+
+    recordLlmUsage('mon-owner', 'mon-cloud', { inputTokens: 0, outputTokens: 0 }, 5)
+    expect(await runToEnd(owner, id)).toMatchObject({ id: 'fake', kind: 'default', fallback: 'budget' })
+    // The spent budget hides the model from the pick list, but must not block other edits.
+    expect((await owner('PATCH', `/monitors/${id}`, { name: 'Renamed', modelId: 'sky' })).status).toBe(200)
+  })
+
+  test('of a global monitor is local, whoever subscribes and whatever they may pick', async () => {
+    expect((await admin('POST', '/monitors/global', { ...BODY, modelId: 'sky' })).status).toBe(400)
+    const { id } = await created(admin, '/monitors/global', { modelId: 'big' })
+    expect((await admin('PATCH', `/monitors/global/${id}`, { modelId: 'sky' })).status).toBe(400)
+    expect((await other('POST', `/monitors/${id}/subscribe`)).status).toBe(200)
+    expect(await runToEnd(other, id)).toMatchObject({ id: 'big', kind: 'local' })
+
+    // A cloud model that got in some other way is refused again at the run.
+    await db.update(monitors).set({ modelId: 'sky' }).where(eq(monitors.id, id))
+    expect(await runToEnd(other, id)).toMatchObject({ kind: 'default', fallback: 'unavailable' })
   })
 })

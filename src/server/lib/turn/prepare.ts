@@ -2,11 +2,12 @@ import { db, uploadedFiles, getAppSetting, getNumberSetting } from '../db.ts'
 import { eq, sql } from 'drizzle-orm'
 import { reformulateLLM } from '../reformulate.ts'
 import { webSearch, webSearchMulti, newSearchBudget, type SearchResult, type EngineError, type SearchBudget } from '../search/index.ts'
-import { fetchUrlAllPages, processUrlsForContext, DEFAULT_MAX_URL_CONTEXT_CHARS, type ProcessedUrl } from '../fetch-url.ts'
+import { fetchUrlAllPages, processUrlsForContext, type ProcessedUrl } from '../fetch-url.ts'
 import { rerankSearchResults } from '../reranker.ts'
 import { memoryTokenBudget, notesRagBudget, spaceRagBudget } from '../rag-settings.ts'
 import { buildMemoryBlock, buildChatFileBlock, buildCollectionBlock, buildNotesBlock, userMemoryBlockIfEnabled, joinMemoryBlocks } from '../memory/index.ts'
 import { contextCharBudget } from '../trim-messages.ts'
+import { contextLimitChars } from '../context-limits.ts'
 import { hasAttachment } from '../../../shared/context.ts'
 import { userQueryOf, additionalInstructions, type TurnContext, type TurnMessage } from './context.ts'
 import { log } from '../log.ts'
@@ -31,9 +32,10 @@ export type ResearchInputs = Awaited<ReturnType<typeof prepareResearch>>
 /** Everything balanced and thorough research needs before the researcher starts: pre-search,
  *  memory and document context, prefetched URLs, and the settings that shape the run. */
 export async function prepareResearch(ctx: TurnContext) {
+  const { showThinking, researchModel } = thinkingFor(ctx)
   const [fetchMaxPages, urlContextChars, fetchSummarize, compressHistory] = await Promise.all([
     getNumberSetting('fetch_max_pages', 8),
-    getNumberSetting('fetch_max_url_context_chars', DEFAULT_MAX_URL_CONTEXT_CHARS),
+    contextLimitChars('url', researchModel.contextTokens),
     getAppSetting('fetch_summarize_overflow', 'false').then(v => v === 'true'),
     getAppSetting('compress_history_overflow', 'false').then(v => v === 'true'),
   ])
@@ -41,7 +43,6 @@ export async function prepareResearch(ctx: TurnContext) {
   const searchBudget = await newSearchBudget(ctx.monitor ? 'monitor' : ctx.focusMode === 'thorough' ? 'thorough' : 'balanced')
   const gathered = await gatherContext(ctx, searchBudget, fetchMaxPages)
 
-  const { showThinking, researchModel } = thinkingFor(ctx)
   // URL text goes into the researcher's context, so it is budgeted against the model that runs it.
   const processedUrls = gathered.prefetchedUrls.length > 0
     ? await processUrlsForContext(gathered.prefetchedUrls, urlBudgetChars(ctx, researchModel.contextTokens, gathered.memoryBlock), fetchSummarize, urlContextChars)

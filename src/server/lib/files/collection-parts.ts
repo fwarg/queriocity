@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { generateText } from 'ai'
 import { sqlite } from '../db.ts'
-import { languageModel, modelTarget, SMALL_MODEL_INPUT_CHARS } from '../llm.ts'
+import { languageModel, modelTarget, smallModelInputChars } from '../llm.ts'
 import { LANGUAGE_RULE } from './transforms.ts'
 import { withoutThinking } from './collection-digests.ts'
 import { log } from '../log.ts'
@@ -79,7 +79,7 @@ export async function outlineOf(fileId: string, parts: DocPart[], abortSignal?: 
 }
 
 async function outlineLine(fileId: string, part: DocPart, abortSignal?: AbortSignal): Promise<string> {
-  const input = part.text.slice(0, SMALL_MODEL_INPUT_CHARS)
+  const input = part.text.slice(0, smallModelInputChars())
   const hash = createHash('sha256').update(OUTLINE_SYSTEM).update('\0').update(input).digest('hex')
   const cached = sqlite.prepare('SELECT line FROM resource_outlines WHERE file_id = ? AND part_hash = ?')
     .get(fileId, hash) as { line: string } | null

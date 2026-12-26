@@ -1,5 +1,7 @@
 import { embed } from 'ai'
-import { getEmbeddingModel, modelTarget, EMBED_MAX_INPUT_CHARS, SMALL_MODEL_INPUT_CHARS } from './llm.ts'
+import { getEmbeddingModel, modelTarget, EMBED_MAX_INPUT_CHARS, smallModelInputChars } from './llm.ts'
+import { adminDefaultTarget } from './llm-catalogue.ts'
+import { attachmentCeilingChars } from './context-limits.ts'
 import { IMAGE_API } from './image-store.ts'
 import { LARGEST_CHUNK_CHARS } from './files/ingest.ts'
 import { remoteModelEndpoints } from './space-lock.ts'
@@ -23,10 +25,10 @@ export function validateConfig(): void {
     warn(`JWT_SECRET is only ${secret.length} characters; use at least 32 (openssl rand -base64 32)`)
   }
 
-  if (!process.env.CONTEXT_TOKEN_LIMIT) {
+  if (!process.env.CONTEXT_TOKEN_LIMIT && !adminDefaultTarget('chat')) {
     warn('CONTEXT_TOKEN_LIMIT is unset, defaulting to 8192 — conversation history will be over-trimmed on any modern model. Set it to your chat model\'s real context window.')
   }
-  if (!process.env.SMALL_MODEL_CONTEXT_TOKENS) {
+  if (!process.env.SMALL_MODEL_CONTEXT_TOKENS && !adminDefaultTarget('small')) {
     warn('SMALL_MODEL_CONTEXT_TOKENS is unset, defaulting to 4096 — set it to the small model\'s real context, or summarisation calls may overflow it.')
   }
   if (!modelTarget('thinking').configured) {
@@ -93,14 +95,14 @@ export function validateConfig(): void {
  *
  *  Async and reading an Admin setting, so it runs with the preflight rather than validateConfig. */
 export async function checkAttachmentBudget(): Promise<void> {
-  const attachmentChars = await getNumberSetting('attachment_chars', 20000)
+  const attachmentChars = await attachmentCeilingChars()
   const extractChars = Math.min(
     await getNumberSetting('memory_extract_chars', 6000),
-    SMALL_MODEL_INPUT_CHARS,
+    smallModelInputChars(),
   )
   if (attachmentChars <= Math.max(EMBED_MAX_INPUT_CHARS, extractChars)) return
   log.warn(
-    `  [config] attachment_chars is ${attachmentChars}, above what the pipeline behind it uses: ` +
+    `  [config] attachments may be up to ${attachmentChars} chars, above what the pipeline behind it uses: ` +
     `retrieval embeds the first ${EMBED_MAX_INPUT_CHARS} chars of a message (EMBED_MAX_INPUT_CHARS) and ` +
     `memory extraction reads the last ${extractChars} (memory_extract_chars, capped by ` +
     `SMALL_MODEL_CONTEXT_TOKENS). The full text still reaches the chat model; only these two are trimmed.`

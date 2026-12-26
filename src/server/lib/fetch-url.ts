@@ -1,7 +1,7 @@
 import { chromium, type Browser, type BrowserContext } from 'playwright'
 import { YoutubeTranscript } from 'youtube-transcript'
 import { generateText } from 'ai'
-import { getSmallModel, SMALL_MODEL_INPUT_CHARS, CHARS_PER_TOKEN } from './llm.ts'
+import { getSmallModel, smallModelInputChars, CHARS_PER_TOKEN } from './llm.ts'
 import { assertFetchableUrl, BlockedUrlError } from './url-guard.ts'
 import { fetchIndexedDocument } from './search/index.ts'
 import { log } from './log.ts'
@@ -351,7 +351,7 @@ export async function fetchUrlAllPages(url: string, maxPages = DEFAULT_MAX_PAGES
   return pages.map((p, i) => `--- Page ${i + 1} ---\n${p}`).join('\n\n')
 }
 
-// Max chunks to process serially (covers up to MAX_SUMMARIZE_CHUNKS × SMALL_MODEL_INPUT_CHARS chars)
+// Max chunks to process serially (covers up to MAX_SUMMARIZE_CHUNKS × smallModelInputChars chars)
 const MAX_SUMMARIZE_CHUNKS = config.fetchSummarizeMaxChunks
 /** Hard cap per URL regardless of budget — prevents one URL consuming the whole context.
  *
@@ -423,19 +423,19 @@ const sectionSummarySystem = (targetChars: number) =>
 export async function summarizeContent(url: string, content: string, targetChars: number): Promise<{ content: string; unread: number }> {
   const hostname = new URL(url).hostname
   const start = performance.now()
-  const numChunks = Math.min(MAX_SUMMARIZE_CHUNKS, Math.ceil(content.length / SMALL_MODEL_INPUT_CHARS))
+  const numChunks = Math.min(MAX_SUMMARIZE_CHUNKS, Math.ceil(content.length / smallModelInputChars()))
   // MAX_SUMMARIZE_CHUNKS bounds cost, so a long enough page cannot be covered. Saying so in the
   // returned text is the point: a summary that stops two thirds of the way through is indistinguish-
   // able from a page that simply ended there, and the model will answer "the page does not mention
   // it" about a section nobody read.
-  const covered = Math.min(content.length, numChunks * SMALL_MODEL_INPUT_CHARS)
+  const covered = Math.min(content.length, numChunks * smallModelInputChars())
   const unreadNote = covered < content.length
     ? `\n[Only the first ${covered} of ${content.length} characters of this page were read; the rest was not summarized and may contain relevant information.]`
     : ''
   const summaries: string[] = []
   try {
     for (let i = 0; i < numChunks; i++) {
-      const chunk = content.slice(i * SMALL_MODEL_INPUT_CHARS, (i + 1) * SMALL_MODEL_INPUT_CHARS)
+      const chunk = content.slice(i * smallModelInputChars(), (i + 1) * smallModelInputChars())
       const perChunkChars = chunkSummaryChars(chunk.length, targetChars, numChunks)
       const { text } = await generateText({
         model: getSmallModel(),

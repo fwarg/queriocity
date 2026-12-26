@@ -7,14 +7,18 @@ import { similarityReport, SIMILARITY_REPORT_LIMIT } from '../lib/files/related.
 import { relatedMinSimilarity as relatedMinSimilaritySetting, relatedMinRelevance as relatedMinRelevanceSetting, notesRagBudget as notesRagBudgetSetting, topicMinSimilarity as topicMinSimilaritySetting, exploreMinRelevance, tagMatchSimilarity as tagMatchSimilaritySetting, tagPlaceSimilarity as tagPlaceSimilaritySetting, memoryTokenBudget as memoryTokenBudgetSetting, spaceRagBudget as spaceRagBudgetSetting } from '../lib/rag-settings.ts'
 import { eq, desc } from 'drizzle-orm'
 import { indexSession, deindexSession } from '../lib/chat-indexer.ts'
-import { EMBED_MAX_INPUT_CHARS, SMALL_MODEL_INPUT_CHARS, researchMaxTokens as researchMaxTokensSetting } from '../lib/llm.ts'
-import { DEFAULT_MAX_URL_CONTEXT_CHARS, MIN_URL_CONTEXT_CHARS, SCRAPE_MAX_CHARS } from '../lib/fetch-url.ts'
+import { EMBED_MAX_INPUT_CHARS, smallModelInputChars, researchMaxTokens as researchMaxTokensSetting } from '../lib/llm.ts'
+import { MIN_URL_CONTEXT_CHARS, SCRAPE_MAX_CHARS } from '../lib/fetch-url.ts'
+import { contextLimit, shareSettingKey } from '../lib/context-limits.ts'
+import { meterBudgetChars } from '../lib/trim-messages.ts'
+import { ATTACHMENT_HARD_MAX_CHARS, MIN_SHARE_PERCENT } from '../../shared/context-limits.ts'
 import { randomUUID, randomInt } from 'crypto'
 import { rateLimitByUser, inviteLimiter } from '../lib/rate-limit.ts'
 import { hashPassword } from '../lib/auth.ts'
 import { authMiddleware, adminMiddleware, type AppEnv } from '../middleware/auth.ts'
-import { getChatModel, getSmallModel, getThinkingModel, getEmbeddingModel, modelTarget, languageModel } from '../lib/llm.ts'
-import { loadCatalogue, saveCatalogue, keyStatus, cloudTarget, catalogueSchema } from '../lib/llm-catalogue.ts'
+import { getChatModel, getSmallModel, getThinkingModel, getEmbeddingModel, modelTarget, envModelTarget, displayName, languageModel } from '../lib/llm.ts'
+import { loadCatalogue, saveCatalogue, keyStatus, cloudTarget, catalogueSchema, defaultModelsSchema, loadDefaultModels, saveDefaultModels, brokenDefault } from '../lib/llm-catalogue.ts'
+import { listProviderModels } from '../lib/model-listing.ts'
 import { allLlmAccess, setLlmAccess, monthlyLlmUsage, meteredUsage } from '../lib/llm-usage.ts'
 import { monthKey } from '../lib/search/usage.ts'
 import { rerank, rerankEnabled } from '../lib/reranker.ts'
@@ -29,6 +33,7 @@ import { DEFAULT_COLLECTION_FULL_TEXT_TOKENS, DEFAULT_COLLECTION_FULL_TEXT_TOKEN
 import { DEFAULT_EXPLORE_MAX_STEPS, MAX_EXPLORE_STEPS } from '../lib/turn/collection-agent.ts'
 import { log } from '../lib/log.ts'
 import { envString } from '../lib/config.ts'
+import type { DefaultModelRole } from '../../shared/llm-catalogue.ts'
 
 type ProbeResult = { ok: boolean; ms: number; info: string }
 
@@ -68,7 +73,7 @@ adminRouter.use('*', authMiddleware)
 adminRouter.use('*', adminMiddleware)
 
 adminRouter.get('/settings', async (c) => {
-  const [memoryTokenBudget, userMemoryTokenBudget, dreamHour, dreamThreshold, dreamTarget, dreamDeep, memoryExtractChars, rerankTopN, ragTopK, ragMinRelevance, ragMinSimilarity, attachmentChars, spaceRagBudget, queryReformulation, chatTitleModel, rssFeedCharsBudget, fetchMaxPages, fetchMaxUrlContextChars, fetchSummarizeOverflow, compressHistoryOverflow, resourceSummary, relatedMinSimilarity, relatedMinRelevance, notesRagBudget, topicMinSimilarity, collectionFullTextTokens, collectionFullTextTokensCloud, collectionExploreMaxSteps, collectionExploreMinRelevance, researchMaxTokens, tagMatchSimilarity, tagPlaceSimilarity] = await Promise.all([
+  const [memoryTokenBudget, userMemoryTokenBudget, dreamHour, dreamThreshold, dreamTarget, dreamDeep, memoryExtractChars, rerankTopN, ragTopK, ragMinRelevance, ragMinSimilarity, spaceRagBudget, queryReformulation, chatTitleModel, fetchMaxPages, fetchSummarizeOverflow, compressHistoryOverflow, resourceSummary, relatedMinSimilarity, relatedMinRelevance, notesRagBudget, topicMinSimilarity, collectionFullTextTokens, collectionFullTextTokensCloud, collectionExploreMaxSteps, collectionExploreMinRelevance, researchMaxTokens, tagMatchSimilarity, tagPlaceSimilarity, rss, attachment, url] = await Promise.all([
     memoryTokenBudgetSetting(),
     getNumberSetting('user_memory_token_budget', 300),
     getNumberSetting('dream_hour', -1),
@@ -80,13 +85,10 @@ adminRouter.get('/settings', async (c) => {
     getNumberSetting('rag_top_k', 15),
     getNumberSetting('rag_min_relevance', 0),
     getNumberSetting('rag_min_similarity', 0),
-    getNumberSetting('attachment_chars', 20000),
     spaceRagBudgetSetting(),
     getAppSetting('query_reformulation', 'true').then(v => v === 'true'),
     getAppSetting('chat_title_model', 'true').then(v => v === 'true'),
-    getNumberSetting('rss_feed_chars_budget', 50000),
     getNumberSetting('fetch_max_pages', 8),
-    getNumberSetting('fetch_max_url_context_chars', DEFAULT_MAX_URL_CONTEXT_CHARS),
     getAppSetting('fetch_summarize_overflow', 'false').then(v => v === 'true'),
     getAppSetting('compress_history_overflow', 'false').then(v => v === 'true'),
     getAppSetting('resource_summary', 'true').then(v => v === 'true'),
@@ -101,12 +103,28 @@ adminRouter.get('/settings', async (c) => {
     researchMaxTokensSetting(),
     tagMatchSimilaritySetting(),
     tagPlaceSimilaritySetting(),
+    contextLimit('rss'),
+    contextLimit('attachment'),
+    contextLimit('url'),
   ])
   // Read-only, derived from the model context env vars. Two of the settings above are silently
   // clamped by these at use time, so the panel needs them to show what a value actually does
   // rather than what was typed.
-  return c.json({ memoryTokenBudget, userMemoryTokenBudget, dreamHour, dreamThreshold, dreamTarget, dreamDeep, memoryExtractChars, rerankTopN, ragTopK, ragMinRelevance, ragMinSimilarity, attachmentChars, spaceRagBudget, queryReformulation, chatTitleModel, rssFeedCharsBudget, fetchMaxPages, fetchMaxUrlContextChars, fetchSummarizeOverflow, compressHistoryOverflow, resourceSummary, relatedMinSimilarity, relatedMinRelevance, notesRagBudget, topicMinSimilarity, collectionFullTextTokens, collectionFullTextTokensCloud, collectionExploreMaxSteps, collectionExploreMinRelevance, researchMaxTokens, tagMatchSimilarity, tagPlaceSimilarity, rerankEnabled: rerankEnabled(), limits: { smallModelInputChars: SMALL_MODEL_INPUT_CHARS, embedInputChars: EMBED_MAX_INPUT_CHARS, scrapeMaxChars: SCRAPE_MAX_CHARS, minUrlContextChars: MIN_URL_CONTEXT_CHARS } })
+  return c.json({ memoryTokenBudget, userMemoryTokenBudget, dreamHour, dreamThreshold, dreamTarget, dreamDeep, memoryExtractChars, rerankTopN, ragTopK, ragMinRelevance, ragMinSimilarity, spaceRagBudget, queryReformulation, chatTitleModel, fetchMaxPages, contextLimits: { rss, attachment, url }, contextModels: await contextModels(), fetchSummarizeOverflow, compressHistoryOverflow, resourceSummary, relatedMinSimilarity, relatedMinRelevance, notesRagBudget, topicMinSimilarity, collectionFullTextTokens, collectionFullTextTokensCloud, collectionExploreMaxSteps, collectionExploreMinRelevance, researchMaxTokens, tagMatchSimilarity, tagPlaceSimilarity, rerankEnabled: rerankEnabled(), limits: { smallModelInputChars: smallModelInputChars(), embedInputChars: EMBED_MAX_INPUT_CHARS, scrapeMaxChars: SCRAPE_MAX_CHARS, minUrlContextChars: MIN_URL_CONTEXT_CHARS } })
 })
+
+/** What each model's limits are worked out from: the default chat model, then every enabled catalogue one. */
+async function contextModels(): Promise<Array<{ label: string; inputChars: number }>> {
+  const chat = modelTarget('chat')
+  const { providers, models } = await loadCatalogue()
+  const enabled = models.filter(m => m.enabled && providers.some(p => p.id === m.providerId && p.enabled))
+  return [{ label: `${displayName(chat)} (default)`, contextTokens: chat.contextTokens }, ...enabled]
+    .map(m => ({ label: m.label, inputChars: meterBudgetChars(m.contextTokens) }))
+}
+
+const share = z.number().int().min(MIN_SHARE_PERCENT).max(100).optional()
+/** A ceiling in characters; 0 is none. */
+const ceiling = (min: number, max: number) => z.union([z.literal(0), z.number().int().min(min).max(max)]).optional()
 
 adminRouter.patch('/settings', zValidator('json', z.object({
   memoryTokenBudget: z.number().int().min(100).max(10000).optional(),
@@ -122,7 +140,8 @@ adminRouter.patch('/settings', zValidator('json', z.object({
   ragMinSimilarity: z.number().min(0).max(1).optional(),
   relatedMinSimilarity: z.number().min(0).max(1).optional(),
   relatedMinRelevance: z.number().min(0).max(1).optional(),
-  attachmentChars: z.number().int().min(1000).max(500000).optional(),
+  attachmentChars: ceiling(1000, ATTACHMENT_HARD_MAX_CHARS),
+  attachmentContextShare: share,
   spaceRagBudget: z.number().int().min(0).max(10000).optional(),
   notesRagBudget: z.number().int().min(0).max(10000).optional(),
   collectionFullTextTokens: z.number().int().min(0).max(1_000_000).optional(),
@@ -135,9 +154,11 @@ adminRouter.patch('/settings', zValidator('json', z.object({
   tagPlaceSimilarity: z.number().min(0).max(1).optional(),
   queryReformulation: z.boolean().optional(),
   chatTitleModel: z.boolean().optional(),
-  rssFeedCharsBudget: z.number().int().min(5000).max(500000).optional(),
+  rssFeedCharsBudget: ceiling(5000, 2_000_000),
+  rssContextShare: share,
   fetchMaxPages: z.number().int().min(0).max(50).optional(),
-  fetchMaxUrlContextChars: z.number().int().min(MIN_URL_CONTEXT_CHARS).max(SCRAPE_MAX_CHARS).optional(),
+  fetchMaxUrlContextChars: ceiling(MIN_URL_CONTEXT_CHARS, SCRAPE_MAX_CHARS),
+  urlContextShare: share,
   fetchSummarizeOverflow: z.boolean().optional(),
   compressHistoryOverflow: z.boolean().optional(),
   resourceSummary: z.boolean().optional(),
@@ -175,6 +196,9 @@ adminRouter.patch('/settings', zValidator('json', z.object({
   if (body.queryReformulation != null) ops.push(setAppSetting('query_reformulation', String(body.queryReformulation)))
   if (body.chatTitleModel != null) ops.push(setAppSetting('chat_title_model', String(body.chatTitleModel)))
   if (body.rssFeedCharsBudget != null) ops.push(setAppSetting('rss_feed_chars_budget', String(body.rssFeedCharsBudget)))
+  if (body.rssContextShare != null) ops.push(setAppSetting(shareSettingKey('rss'), String(body.rssContextShare)))
+  if (body.attachmentContextShare != null) ops.push(setAppSetting(shareSettingKey('attachment'), String(body.attachmentContextShare)))
+  if (body.urlContextShare != null) ops.push(setAppSetting(shareSettingKey('url'), String(body.urlContextShare)))
   if (body.fetchMaxPages != null) ops.push(setAppSetting('fetch_max_pages', String(body.fetchMaxPages)))
   if (body.fetchMaxUrlContextChars != null) ops.push(setAppSetting('fetch_max_url_context_chars', String(body.fetchMaxUrlContextChars)))
   if (body.fetchSummarizeOverflow != null) ops.push(setAppSetting('fetch_summarize_overflow', String(body.fetchSummarizeOverflow)))
@@ -348,16 +372,46 @@ adminRouter.get('/models-test', async (c) => {
 
 adminRouter.get('/llm-catalogue', async (c) => {
   const catalogue = await loadCatalogue()
-  return c.json({ catalogue, keys: keyStatus(catalogue) })
+  const envName = (role: DefaultModelRole) => { const t = envModelTarget(role); return t.configured ? displayName(t) : null }
+  return c.json({
+    catalogue, keys: keyStatus(catalogue), defaults: loadDefaultModels(),
+    // What each role runs on without an admin choice; null borrows the chat model.
+    envModels: { chat: envName('chat'), thinking: envName('thinking'), small: envName('small') },
+  })
 })
 
 adminRouter.put('/llm-catalogue', zValidator('json', catalogueSchema), async (c) => {
   const catalogue = c.req.valid('json')
+  const broken = brokenDefault(catalogue, loadDefaultModels())
+  if (broken) return c.json({ error: `${broken}. Choose another default first.` }, 409)
   // Logged because the catalogue decides which outside services may receive users' prompts.
   const enabled = catalogue.providers.filter(p => p.enabled).map(p => `${p.id} (${p.baseURL})`)
   log.info(`  [admin] LLM catalogue saved by ${c.get('userId')} — ${catalogue.models.length} model(s), enabled providers: ${enabled.join(', ') || 'none'}`)
   await saveCatalogue(catalogue)
   return c.json({ ok: true })
+})
+
+/** Sets the default models; a role left out goes back to env. Applies to the next call, without a restart. */
+adminRouter.put('/default-models', zValidator('json', defaultModelsSchema), async (c) => {
+  const defaults = c.req.valid('json')
+  const broken = brokenDefault(await loadCatalogue(), defaults)
+  if (broken) return c.json({ error: broken }, 400)
+  await saveDefaultModels(defaults)
+  log.info(`  [admin] default models set by ${c.get('userId')} — ${Object.entries(defaults).map(([r, m]) => `${r}=${m}`).join(', ') || 'all from env'}`)
+  return c.json({ ok: true })
+})
+
+/** What a saved provider offers. Never an unsaved one: its URL would be sent the key before validation. */
+adminRouter.post('/llm-catalogue/list', zValidator('json', z.object({ providerId: z.string() })), async (c) => {
+  const { providerId } = c.req.valid('json')
+  const provider = (await loadCatalogue()).providers.find(p => p.id === providerId)
+  if (!provider) return c.json({ error: 'Save the provider first' }, 404)
+  try {
+    return c.json({ models: await listProviderModels(provider) })
+  } catch (e) {
+    log.warn(`  [admin] listing models of ${provider.id} failed:`, e)
+    return c.json({ error: `Could not list models: ${e instanceof Error ? e.message : String(e)}` }, 502)
+  }
 })
 
 // Reasoning models spend output tokens before answering, so the probe allows some room for that.

@@ -168,11 +168,14 @@ function makeMdComponents(highlighted: string | null, onCitationClick: (key: str
 function ModelBadge({ model }: { model: AnswerModel }) {
   const t = useT()
   return (
-    <span
-      title={describeAnswerModel(model, t)}
-      className={`mr-auto truncate max-w-[14rem] rounded px-1.5 text-[11px] ${model.kind === 'cloud' ? 'bg-amber-900/40 text-amber-300' : 'text-gray-500'}`}
-    >
-      {answerModelBadge(model, t)}
+    <span className="mr-auto flex flex-wrap items-center gap-2 min-w-0">
+      <span
+        title={describeAnswerModel(model, t)}
+        className={`truncate max-w-[14rem] rounded px-1.5 text-[11px] ${model.kind === 'cloud' ? 'bg-amber-900/40 text-amber-300' : 'text-gray-500'}`}
+      >
+        {answerModelBadge(model, t)}
+      </span>
+      {model.fallback && <span className="text-[11px] text-amber-400">{t(`modelNotice.${model.fallback}`)}</span>}
     </span>
   )
 }

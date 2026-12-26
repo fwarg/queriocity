@@ -95,7 +95,7 @@ export const sv: Catalog = {
   'notesFirst.label': 'Anteckningar först',
   'notesFirst.title': 'Svara utifrån dina egna anteckningar, och anteckningarna de länkar till, innan webben söks',
   'input.truncated': 'bara {shown}k av {total}k tecken',
-  'input.truncatedTitle': 'Dokumentet är längre än en bilaga får vara, så bara början skulle skickas. I biblioteket söks det i stället, så att alla delar kan hittas.',
+  'input.truncatedTitle': 'Dokumentet är längre än den valda modellen eller gränsen för bilagor tillåter, så bara början skulle skickas. I biblioteket söks det i stället, så att alla delar kan hittas.',
   'input.toLibrary': 'Lägg i biblioteket i stället',
   'input.addedToLibrary': '{filename} finns nu i ditt bibliotek; frågor hittar de relevanta delarna.',
   'split.title': 'Dela upp i anteckningar',
@@ -943,6 +943,9 @@ export const sv: Catalog = {
   'monitorEdit.promptFeedsPlaceholder': 'Sammanfatta de viktigaste nyheterna från mina valda nyhetskällor. Gruppera efter ämne. Ange källtyp och region för varje nyhet.',
   'monitorEdit.useSuggested': 'Använd föreslagen prompt',
   'monitorEdit.mode': 'Läge',
+  'monitorEdit.model': 'Modell',
+  'monitorEdit.modelCloudNote': 'Varje körning skickas till {provider} och belastar din månadsbudget. När den är slut svarar standardmodellen i stället.',
+  'monitorEdit.modelUnavailable': '{id} (inte tillgänglig, standardmodellen används)',
   'monitorEdit.keepLast': 'Behåll senaste',
   'monitorEdit.interval': 'Intervall',
   'monitorEdit.preset1h': '1 timme',
@@ -979,6 +982,7 @@ export const sv: Catalog = {
   'error.wrong_password': 'Nuvarande lösenord är fel',
   'error.image_locked': 'Bildgenerering är inte tillgänglig i en låst chatt — den skulle skicka beskrivningen till bildservern.',
   'error.monitor_space_locked': 'Kördes inte: bevakningens utrymme är låst, och en bevakning söker på webben.',
+  'error.monitor_model_refused': 'Modellen kan inte användas för den här bevakningen. Välj en annan.',
 
   // --- Sidfot under svaret ---
   'answer.answeredIn': 'Svarade på',

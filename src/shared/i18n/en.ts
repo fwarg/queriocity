@@ -99,7 +99,7 @@ export const en = {
   'notesFirst.label': 'Notes first',
   'notesFirst.title': 'Answer from your own notes, and the notes they link to, before searching the web',
   'input.truncated': 'only {shown}k of {total}k characters',
-  'input.truncatedTitle': 'The document is longer than an attachment may be, so only its beginning would be sent. In the library it is searched instead, so every part can be found.',
+  'input.truncatedTitle': 'The document is longer than the chosen model or the attachment limit allows, so only its beginning would be sent. In the library it is searched instead, so every part can be found.',
   'input.toLibrary': 'Add to library instead',
   'input.addedToLibrary': '{filename} is in your library now; questions find the relevant parts of it.',
   'split.title': 'Split into notes',
@@ -947,6 +947,9 @@ export const en = {
   'monitorEdit.promptFeedsPlaceholder': 'Summarise the most important stories from my selected news sources. Group by topic. Note the source type and region for each story.',
   'monitorEdit.useSuggested': 'Use suggested prompt',
   'monitorEdit.mode': 'Mode',
+  'monitorEdit.model': 'Model',
+  'monitorEdit.modelCloudNote': 'Each run is sent to {provider} and spends your monthly budget. When it is used up, the default model answers instead.',
+  'monitorEdit.modelUnavailable': '{id} (not available, the default is used)',
   'monitorEdit.keepLast': 'Keep last',
   'monitorEdit.interval': 'Interval',
   'monitorEdit.preset1h': '1 hour',
@@ -983,6 +986,7 @@ export const en = {
   'error.wrong_password': 'Current password is incorrect',
   'error.image_locked': 'Image generation is unavailable in a locked chat — it would send the prompt to the diffusion server.',
   'error.monitor_space_locked': 'Not run: the monitor\'s space is locked, and a monitor searches the web.',
+  'error.monitor_model_refused': 'That model cannot be used for this monitor. Choose another.',
 
   // --- Answer footer ---
   'answer.answeredIn': 'Answered in',

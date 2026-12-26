@@ -4,6 +4,7 @@ import { getAppSettingSync } from './db.ts'
 import { observeResponse, modelMiddleware, type ResponseProbe, type TokenUsage } from './llm-metering.ts'
 import { log } from './log.ts'
 import { config, envString, envInt } from './config.ts'
+import { adminDefaultTarget } from './llm-catalogue.ts'
 
 export type { TokenUsage } from './llm-metering.ts'
 
@@ -102,10 +103,10 @@ const DEFAULT_CONTEXT_TOKENS: Record<ModelRole, number> = { chat: 8192, small: 4
 const contextTokensFor = (role: ModelRole): number =>
   envInt(CONTEXT_ENV[role], DEFAULT_CONTEXT_TOKENS[role], 1)
 
-const SMALL_MODEL_CONTEXT_TOKENS = contextTokensFor('small')
-// Usable input budget for one small-model call, in chars: reserves 30% of its context for the
-// system prompt + output.
-export const SMALL_MODEL_INPUT_CHARS = Math.floor(SMALL_MODEL_CONTEXT_TOKENS * 0.7 * CHARS_PER_TOKEN)
+/** Usable input budget for one small-model call, in chars: reserves 30% of its context for the system
+ *  prompt + output. Read per call, since the admin may change the small model at any time. */
+export const smallModelInputChars = (): number =>
+  Math.floor(modelTarget('small').contextTokens * 0.7 * CHARS_PER_TOKEN)
 
 /** Two different embedding limits, which used to be one number and should not have been.
  *
@@ -141,7 +142,7 @@ export const DEFAULT_BASE_URL = 'http://localhost:11434/api'
 export const DEFAULT_CHAT_MODEL = 'llama3.2'
 export const DEFAULT_EMBED_MODEL = 'nomic-embed-text'
 
-/** Where a role's model lives and what it is. The one place model env vars are read. */
+/** Where a role's model lives and what it is. */
 export interface ModelTarget extends ProviderConfig {
   role: ModelRole
   model: string
@@ -167,7 +168,7 @@ export const outputCap = (t: ModelTarget, fallback: number): number => t.maxOutp
 
 const ROLE_ENV_PREFIX: Record<Exclude<ModelRole, 'chat'>, string> = { small: 'SMALL', thinking: 'THINKING', embed: 'EMBED' }
 
-function chatTarget(): ModelTarget {
+function envChatTarget(): ModelTarget {
   return {
     role: 'chat',
     provider: envString('CHAT_PROVIDER') ?? envString('BASE_PROVIDER') ?? 'openai',
@@ -180,9 +181,20 @@ function chatTarget(): ModelTarget {
   }
 }
 
-/** A role's resolved model config; every unset field falls back to the chat model's. */
+/** A role's model: the admin's default, else env's. A role with no model of its own borrows the chat
+ *  model, the admin's included. */
 export function modelTarget(role: ModelRole): ModelTarget {
-  const chat = chatTarget()
+  if (role === 'embed') return envModelTarget(role)
+  const own = adminDefaultTarget(role)
+  if (own) return own
+  const env = envModelTarget(role)
+  const chat = env.configured ? null : adminDefaultTarget('chat')
+  return chat ? { ...chat, role, configured: false } : env
+}
+
+/** A role's model as env configures it; every unset field falls back to env's chat model. */
+export function envModelTarget(role: ModelRole): ModelTarget {
+  const chat = envChatTarget()
   if (role === 'chat') return chat
   const prefix = ROLE_ENV_PREFIX[role]
   // Empty counts as unset: env.template leaves `SMALL_MODEL=` blank to mean "use the chat model".
@@ -251,7 +263,7 @@ export interface TurnModels {
   flash: ModelTarget
 }
 
-/** The env-configured local models for a turn: the default, and the only set monitors use. */
+/** The default models for a turn: the admin's, else env's. */
 export function localTurnModels(): TurnModels {
   const chat = modelTarget('chat')
   const thinking = modelTarget('thinking')

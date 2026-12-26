@@ -17,6 +17,17 @@ describe('migrate', () => {
     expect(versionOf(d)).toBe(LATEST_VERSION)
   })
 
+  test('brings a version 4 database up to date, its monitors on the default model', () => {
+    const d = new Database(':memory:')
+    migrate(d)
+    d.run('ALTER TABLE monitors DROP COLUMN model_id')
+    d.run('PRAGMA user_version = 4')
+    d.run("INSERT INTO monitors (id, name, prompt_text, interval_minutes, created_at, updated_at) VALUES ('m', 'News', 'p', 60, 0, 0)")
+    migrate(d)
+    expect(versionOf(d)).toBe(LATEST_VERSION)
+    expect(d.query('SELECT name, model_id FROM monitors').get()).toEqual({ name: 'News', model_id: null })
+  })
+
   test('refuses a database from before the baseline, naming the script that converts it', () => {
     const d = new Database(':memory:')
     d.run('CREATE TABLE users (id TEXT PRIMARY KEY)')

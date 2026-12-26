@@ -4,7 +4,7 @@ import { generateText } from 'ai'
 import { randomUUID } from 'crypto'
 import { db, spaceMemories, sqlite, getNumberSetting } from '../db.ts'
 import { eq } from 'drizzle-orm'
-import { getSmallModel, SMALL_MODEL_INPUT_CHARS } from '../llm.ts'
+import { getSmallModel, smallModelInputChars } from '../llm.ts'
 import { embedTexts } from '../embeddings.ts'
 import { type MemorySource, type RankableSource, type MemoryFact, MEMORY_MAX_SOURCES, slimSource, dedupeByUrl, unionSources, pickFallbackSources, mapFactCitations } from './sources.ts'
 import { getSpaceMemories, embedMemory, backfillMemoryEmbeddings, nearestMemoryIds } from './store.ts'
@@ -215,7 +215,7 @@ export async function extractMemoriesPostHoc(
   // rather than extracting less. A non-numeric setting falls back to 6000 (getNumberSetting): as NaN,
   // `slice(-NaN)` would silently return the *whole* string, disabling the limit rather than tripping it.
   const configured = await getNumberSetting('memory_extract_chars', 6000)
-  const maxChars = Math.min(configured, SMALL_MODEL_INPUT_CHARS)
+  const maxChars = Math.min(configured, smallModelInputChars())
   const combined = `User: ${userContent}\n\nAssistant: ${assistantContent}`
   const result = await generateText({
     model: getSmallModel(),

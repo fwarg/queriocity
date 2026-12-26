@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { useT } from '../lib/i18n.tsx'
+import { MonitorModelField } from './MonitorModelField.tsx'
 import type { TranslationKey } from '@shared/i18n/index.ts'
 import { Modal } from './Modal.tsx'
 import { fetchFeeds, type Monitor, type Space, type FeedRegion } from '../lib/api.ts'
@@ -10,6 +11,8 @@ interface Props {
   initial?: Monitor
   spaces: Space[]
   timezone?: string
+  /** Asks for consent to cloud models; a global monitor never needs it, being local only. */
+  cloudConsent?: () => Promise<boolean>
   onSave: (data: Omit<Monitor, 'id' | 'createdAt' | 'isGlobal' | 'subscribed'> & { timezone?: string | null }) => Promise<void>
   onClose: () => void
   isGlobal?: boolean
@@ -39,7 +42,7 @@ function typeColor(type: string): string {
   return 'bg-gray-800 text-gray-400'
 }
 
-export function MonitorEditor({ initial, spaces, timezone, onSave, onClose, isGlobal }: Props) {
+export function MonitorEditor({ initial, spaces, timezone, cloudConsent, onSave, onClose, isGlobal }: Props) {
   const t = useT()
   const [tab, setTab] = useState<'general' | 'sources'>('general')
   const [name, setName] = useState(initial?.name ?? '')
@@ -55,6 +58,7 @@ export function MonitorEditor({ initial, spaces, timezone, onSave, onClose, isGl
   const [spaceId, setSpaceId] = useState<string>(initial?.spaceId ?? '')
   const [preferredHour, setPreferredHour] = useState<number | null>(initial?.preferredHour ?? null)
   const [monitorTimezone, setMonitorTimezone] = useState<string>(initial?.timezone ?? '')
+  const [modelId, setModelId] = useState(initial?.modelId ?? null)
   const [enabled, setEnabled] = useState(initial?.enabled ?? true)
   const [feedSources, setFeedSources] = useState<string[]>(initial?.feedSources ?? [])
   const [catalog, setCatalog] = useState<FeedRegion[] | null>(null)
@@ -118,6 +122,7 @@ export function MonitorEditor({ initial, spaces, timezone, onSave, onClose, isGl
         preferredHour: showHourPicker ? preferredHour : null,
         timezone: isGlobal ? (monitorTimezone.trim() || null) : undefined,
         spaceId: spaceId || null,
+        modelId,
         enabled,
         feedSources: feedSources.length > 0 ? feedSources : null,
       })
@@ -227,6 +232,8 @@ export function MonitorEditor({ initial, spaces, timezone, onSave, onClose, isGl
                 />
               </div>
             </div>
+
+            <MonitorModelField value={modelId} onChange={setModelId} isGlobal={!!isGlobal} cloudConsent={cloudConsent} />
 
             <div>
               <label className="block text-xs text-gray-400 mb-1">{t('monitorEdit.interval')}</label>

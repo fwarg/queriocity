@@ -10,7 +10,7 @@ import { startFakeOpenAI } from './test-support/fake-openai.ts'
 import { envOverride } from './test-support/env-override.ts'
 
 const { trimMessages, compressMessages } = await import('./trim-messages.ts')
-const { SMALL_MODEL_INPUT_CHARS, CHARS_PER_TOKEN } = await import('./llm.ts')
+const { smallModelInputChars, CHARS_PER_TOKEN } = await import('./llm.ts')
 
 /** A message of about `tokens` estimated tokens (chars / 4, plus JSON overhead). */
 const msg = (role: 'user' | 'assistant', label: string, tokens = 100): ModelMessage =>
@@ -132,7 +132,7 @@ describe('compressMessages', () => {
 
   test('reports as lost the oldest messages that fall outside what the summary covers', async () => {
     // Each message is a third of the summariser's whole input window, so the oldest of many fall out.
-    const big = Math.ceil((6 * SMALL_MODEL_INPUT_CHARS) / 3 / 4)
+    const big = Math.ceil((6 * smallModelInputChars()) / 3 / 4)
     const history = Array.from({ length: 8 }, (_, i) => msg(i % 2 ? 'assistant' : 'user', `m${i}`, big))
     const { report } = await compressMessages(history, big + 50, '', 2000)
     expect(report.cut).toBe(7)

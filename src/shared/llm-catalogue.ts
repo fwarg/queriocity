@@ -58,9 +58,42 @@ export interface CloudModel {
   enabled: boolean
 }
 
+/** A model as its provider lists it. Whatever the provider does not state is absent, never guessed. */
+export interface ListedModel {
+  /** The provider's name for it, as `CloudModel.model`. */
+  model: string
+  label: string
+  contextTokens?: number
+  maxOutputTokens?: number
+  /** Price per million input / output tokens, in `currency`. */
+  priceIn?: number
+  priceOut?: number
+  currency?: string
+  tools?: boolean
+  vision?: boolean
+}
+
 export interface LlmCatalogue {
   providers: CloudProvider[]
   models: CloudModel[]
+}
+
+/** Roles whose default model the admin may choose; embeddings stay in env, since changing them rebuilds every vector. */
+export const DEFAULT_MODEL_ROLES = ['chat', 'thinking', 'small'] as const
+export type DefaultModelRole = typeof DEFAULT_MODEL_ROLES[number]
+/** Catalogue ids of the admin's default models; a role absent here uses the env model. */
+export type DefaultModels = Partial<Record<DefaultModelRole, string>>
+
+/** Why a catalogue model cannot be the default for a role; null when it can. Local only: defaults
+ *  also answer in locked spaces and run the background helpers. */
+export function defaultModelProblem({ providers, models }: LlmCatalogue, role: DefaultModelRole, id: string): string | null {
+  const model = models.find(m => m.id === id)
+  const provider = providers.find(p => p.id === model?.providerId)
+  if (!model || !provider) return 'it is not in the catalogue'
+  if (!model.enabled || !provider.enabled) return 'it is not enabled'
+  if (provider.kind !== 'local') return 'it is not on the local network'
+  if (model.role !== 'both' && (model.role === 'thinking') !== (role === 'thinking')) return `it is set to be used for ${model.role} only`
+  return null
 }
 
 /** What an admin granted one user: the cloud switch, and a monthly budget per provider they may use. */
@@ -102,6 +135,8 @@ export interface ModelChoices {
   models: PickableModel[]
   /** The default models: flash's, the chat model, and the thinking model thorough may use. */
   defaults: { flash: DefaultModel; chat: DefaultModel; thinking: DefaultModel }
+  /** Percent of a model's `budgetChars` one attachment may take; more is cut when the message is sent. */
+  attachmentSharePercent?: number
 }
 
 export interface DefaultModel {
@@ -126,6 +161,8 @@ export interface AnswerModel {
   currency?: string
   /** What the answer's calls used, local models included; absent for a cached answer. */
   tokens?: AnswerTokens
+  /** Why a monitor's own model did not write this answer: nobody watched the run to be told then. */
+  fallback?: ModelFallbackReason
 }
 
 /** Token counts summed over an answer's calls of the answering model (helpers on the small model,

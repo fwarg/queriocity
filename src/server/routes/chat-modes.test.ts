@@ -78,6 +78,22 @@ describe('flash', () => {
   })
 })
 
+describe('an attachment larger than the model\'s share', () => {
+  test('is cut in the prompt and stored whole', async () => {
+    const restore = envOverride({ CONTEXT_TOKEN_LIMIT: '8192' })
+    try {
+      const model = useModel([{ text: ['Read.'] }])
+      const question = `Summarise\n\n---\n[long.txt]\n${'word '.repeat(3900)}THE-END`
+      await chat('modes-attachment', 'flash', question)
+      const prompt = JSON.stringify(model.requests[0])
+      expect(prompt).toContain('truncated to fit the context window')
+      expect(prompt).not.toContain('THE-END')
+      const rows = await db.select().from(messages).where(eq(messages.sessionId, 'modes-attachment'))
+      expect(rows.find(r => r.role === 'user')?.content).toBe(question)
+    } finally { restore() }
+  })
+})
+
 describe('balanced', () => {
   test('reports pre-search, streams the answer, and stores sources with snippets', async () => {
     const model = useModel([{ text: ['Bees make honey [1].'] }])

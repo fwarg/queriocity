@@ -42,7 +42,7 @@ async function show() {
     'GET /api/monitors/m1/runs': () => [{ id: 'r1', monitorId: 'm1', sessionId: 's1', runAt: Date.now() / 1000 }],
   }
   const opened: string[] = []
-  render(<MonitorsView spaces={[]} isAdmin={false} onOpenSession={id => opened.push(id)} />)
+  render(<MonitorsView spaces={[]} isAdmin={false} cloudConsent={async () => true} onOpenSession={id => opened.push(id)} />)
   await screen.findByText('News')
   return { server, opened }
 }

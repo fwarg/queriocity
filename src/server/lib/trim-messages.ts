@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { generateText } from 'ai'
 import type { ModelMessage } from 'ai'
 import type { ContextReport } from '../../shared/context.ts'
-import { getSmallModel, SMALL_MODEL_INPUT_CHARS, CHARS_PER_TOKEN, estimateTokens as estimate, tokensToChars } from './llm.ts'
+import { getSmallModel, smallModelInputChars, CHARS_PER_TOKEN, estimateTokens as estimate, tokensToChars } from './llm.ts'
 import { log } from './log.ts'
 
 // Fraction of the model's context window budgeted for input (system + history + tool content);
@@ -30,7 +30,7 @@ const NO_PINS: ReadonlySet<number> = new Set()
 // A pinned message is shortened to fit rather than dropped, but never below this: the question
 // and the start of its document stay readable.
 const MIN_PINNED_CHARS = 1000
-const TRUNCATED_NOTE = '\n\n[…truncated to fit the context window]'
+export const TRUNCATED_NOTE = '\n\n[…truncated to fit the context window]'
 
 interface TrimSplit {
   kept: ModelMessage[]
@@ -175,7 +175,7 @@ export interface HistorySummary {
 // itself is unsafe — ModelMessage[] role-alternation/tool-pairing constraints make inserting a
 // synthetic mid-array message risky; the system string is a single always-present slot that's
 // safe to append to). Chunks the dropped content against the small model's own context window
-// (SMALL_MODEL_INPUT_CHARS), exactly like summarizeContent does for oversized URL content — if the
+// (smallModelInputChars), exactly like summarizeContent does for oversized URL content — if the
 // dropped range is larger than MAX_HISTORY_COMPRESS_CHUNKS chunks can cover, only the most recent
 // slice of it (closest to the current topic) is summarized; the oldest remainder is dropped
 // entirely rather than partially represented. Falls back to a plain hard-drop on any generateText
@@ -238,7 +238,7 @@ async function updateSummary(
 /** Summarises the whole trimmed range from scratch; only its most recent part if it is too large. */
 async function buildSummary(parts: string[], hashes: string[], budgetChars: number): Promise<HistorySummary> {
   const fullInput = parts.join('\n\n')
-  const maxInputChars = MAX_HISTORY_COMPRESS_CHUNKS * SMALL_MODEL_INPUT_CHARS
+  const maxInputChars = MAX_HISTORY_COMPRESS_CHUNKS * smallModelInputChars()
   const input = fullInput.length > maxInputChars ? fullInput.slice(fullInput.length - maxInputChars) : fullInput
   if (fullInput.length > maxInputChars) {
     log.info(`  [chat] history compression: dropped range too large (${fullInput.length}c) for ${MAX_HISTORY_COMPRESS_CHUNKS} chunks — summarizing only the most recent ${maxInputChars}c`)
@@ -251,8 +251,8 @@ async function buildSummary(parts: string[], hashes: string[], budgetChars: numb
  *  too many for the chunk cap, so the caller rebuilds instead. */
 async function extendSummary(summary: string, fresh: string[], budgetChars: number): Promise<string | null> {
   const input = fresh.join('\n\n')
-  if (input.length > MAX_HISTORY_COMPRESS_CHUNKS * SMALL_MODEL_INPUT_CHARS) return null
-  const window = Math.max(SMALL_MODEL_INPUT_CHARS - summary.length, Math.floor(SMALL_MODEL_INPUT_CHARS / 2))
+  if (input.length > MAX_HISTORY_COMPRESS_CHUNKS * smallModelInputChars()) return null
+  const window = Math.max(smallModelInputChars() - summary.length, Math.floor(smallModelInputChars() / 2))
   let current = summary
   for (let i = 0; i < input.length; i += window) {
     const { text } = await generateText({
@@ -294,11 +294,11 @@ Output ONLY the summary, no preamble. Target approximately ${targetChars} charac
 
 /** Summarizes `input` in serial small-model chunks, to roughly `budgetChars` in total. */
 async function summarizeHistory(input: string, budgetChars: number): Promise<string> {
-  const numChunks = Math.min(MAX_HISTORY_COMPRESS_CHUNKS, Math.ceil(input.length / SMALL_MODEL_INPUT_CHARS))
+  const numChunks = Math.min(MAX_HISTORY_COMPRESS_CHUNKS, Math.ceil(input.length / smallModelInputChars()))
   const perChunkChars = Math.floor(budgetChars / numChunks)
   const summaries: string[] = []
   for (let i = 0; i < numChunks; i++) {
-    const chunk = input.slice(i * SMALL_MODEL_INPUT_CHARS, (i + 1) * SMALL_MODEL_INPUT_CHARS)
+    const chunk = input.slice(i * smallModelInputChars(), (i + 1) * smallModelInputChars())
     const { text } = await generateText({
       model: getSmallModel(),
       system: summarizeSystem(perChunkChars),

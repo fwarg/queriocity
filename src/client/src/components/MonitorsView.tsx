@@ -28,6 +28,7 @@ interface Props {
   spaces: Space[]
   isAdmin: boolean
   timezone?: string
+  cloudConsent: () => Promise<boolean>
   onOpenSession: (sessionId: string, title: string) => void
   onCountChange?: (n: number) => void
 }
@@ -209,7 +210,7 @@ function MonitorCard({ monitor, onEdit, onDelete, onRun, onOpenSession, isGlobal
   )
 }
 
-export function MonitorsView({ spaces, isAdmin, timezone, onOpenSession, onCountChange }: Props) {
+export function MonitorsView({ spaces, isAdmin, timezone, cloudConsent, onOpenSession, onCountChange }: Props) {
   const t = useT()
   const confirm = useConfirm()
   const [monitors, setMonitors] = useState<Monitor[]>([])
@@ -459,6 +460,7 @@ export function MonitorsView({ spaces, isAdmin, timezone, onOpenSession, onCount
           initial={editor === 'new' ? undefined : editor as Monitor}
           spaces={spaces}
           timezone={timezone}
+          cloudConsent={cloudConsent}
           onSave={handleSave}
           onClose={() => setEditor(null)}
         />

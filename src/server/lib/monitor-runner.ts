@@ -1,7 +1,9 @@
-import { db, monitors, monitorSubscriptions, monitorRuns, chatSessions, messages, getNumberSetting } from './db.ts'
+import { db, monitors, monitorSubscriptions, monitorRuns, chatSessions, messages, users, parseSettings } from './db.ts'
 import { eq, and, lte, desc, count } from 'drizzle-orm'
 import { randomUUID } from 'crypto'
 import { executeChatAndSave } from './chat-executor.ts'
+import { contextLimitChars } from './context-limits.ts'
+import { resolveMonitorModels } from './cloud-models.ts'
 import { fetchSelectedFeeds, maxArticleAgeDays } from './rss.ts'
 import { isSpaceLocked } from './space-lock.ts'
 import type { SearchResult } from './search/index.ts'
@@ -149,12 +151,16 @@ async function runMonitorForUser(
   log.info(`  [monitor] running "${monitor.name}" for user=${userId}`)
   const sessionId = randomUUID()
 
+  const userRow = await db.select({ settings: users.settings }).from(users).where(eq(users.id, userId)).get()
+  const resolved = await resolveMonitorModels(monitor, userId, parseSettings(userRow?.settings ?? '{}').cloudAcknowledged === true)
+  if (resolved.fallback) log.warn(`  [monitor] "${monitor.name}" runs on the default model instead of ${monitor.modelId}: ${resolved.fallback.reason}`)
+
   let feedItems: SearchResult[] | undefined
   if (monitor.feedSources) {
     const selectedNames = JSON.parse(monitor.feedSources) as string[]
     if (selectedNames.length > 0) {
-      log.info(`  [monitor] fetching ${selectedNames.length} RSS feeds`)
-      const charsBudget = await getNumberSetting('rss_feed_chars_budget', 50000)
+      const charsBudget = await contextLimitChars('rss', resolved.models.chat.contextTokens)
+      log.info(`  [monitor] fetching ${selectedNames.length} RSS feeds, up to ${charsBudget} chars for ${resolved.models.chat.model}`)
       feedItems = await fetchSelectedFeeds(selectedNames, charsBudget, maxArticleAgeDays(monitor.intervalMinutes))
       log.info(`  [monitor] got ${feedItems.length} feed items total`)
     }
@@ -169,6 +175,7 @@ async function runMonitorForUser(
     focusMode: monitor.focusMode === 'thorough' ? 'thorough' : 'balanced',
     spaceId: monitor.spaceId ?? undefined,
     feedItems,
+    resolved,
   })
 
   const now = new Date()

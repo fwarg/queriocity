@@ -11,7 +11,7 @@ import { eq } from 'drizzle-orm'
 import { randomUUID } from 'crypto'
 import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
 import { hasTrustedSearch } from '../lib/search/index.ts'
-import { getFlashModel } from '../lib/llm.ts'
+import { getFlashModel, targetLabel } from '../lib/llm.ts'
 import { resolveTurnModels, modelChoices, answerModelOf, attachAnswer, pickedModelOf, type ResolvedModels } from '../lib/cloud-models.ts'
 import type { AnswerModel } from '../../shared/llm-catalogue.ts'
 import type { ChatEvent, WireFileSource, WireSource } from '../../shared/chat-events.ts'
@@ -284,7 +284,9 @@ chatRouter.post('/', rateLimitByUser(chatLimiter, 'chat'), zValidator('json', ch
     [...(searchCategories ?? [])].sort().join(','),
     locked ? 'locked' : '',
     // The model that actually answers, so a cloud answer is never replayed for a local request.
+    // The defaults count too: the admin may change them while the server runs.
     resolved.cloud?.id ?? '',
+    ...[resolved.models.chat, resolved.models.thinking, resolved.models.flash].map(targetLabel),
   ].join('|')
 
   // History is part of the key: without it, two unrelated conversations ending in the same

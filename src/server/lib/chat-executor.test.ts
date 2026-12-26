@@ -61,7 +61,7 @@ describe('monitor executor', () => {
     expect(sources[0]).toEqual({ title: 'Result 1', url: 'https://site1.example.com/page', content: 'Snippet about result 1.' })
     // Monitors answer on the default chat model, which is recorded with the answer.
     const stored = await db.select({ model: messages.model }).from(messages).where(eq(messages.sessionId, 'exec-balanced')).all()
-    expect(stored.map(r => r.model).filter(Boolean)).toEqual([JSON.stringify({ id: 'fake', label: 'fake', kind: 'default' })])
+    expect(stored.flatMap(r => r.model ? [JSON.parse(r.model)] : [])).toEqual([{ id: 'fake', label: 'fake', kind: 'default', tokens: expect.objectContaining({ calls: 1 }) }])
   })
 
   test('balanced falls back to synthesis when the researcher answers with nothing', async () => {

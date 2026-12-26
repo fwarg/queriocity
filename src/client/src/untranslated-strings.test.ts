@@ -28,7 +28,13 @@ const SKIPPED_FILES = new Set([
   // Admin-only, left English by decision — see the Languages section in README.md.
   'AdminPanel.tsx',
   'AdminSearchPanel.tsx',
+  'AdminContextLimits.tsx',
   'AdminModelsPanel.tsx',
+  'DefaultModels.tsx',
+  'adminFields.tsx',
+  'ModelBrowser.tsx',
+  'ModelCard.tsx',
+  'ProviderCard.tsx',
   'AdminCloudAccess.tsx',
   'AdminSimilarityPanel.tsx',
 ])

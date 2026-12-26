@@ -5,8 +5,10 @@
 import { localTurnModels, displayName, type ModelTarget, type TokenUsage, type TurnModels } from './llm.ts'
 import { loadCatalogue, cloudTarget } from './llm-catalogue.ts'
 import { getLlmAccess, userSpend, providerSpend, meteredUsage, addAnswerCost } from './llm-usage.ts'
-import { isLocalEndpoint } from './space-lock.ts'
+import { isLocalEndpoint } from './url-guard.ts'
+import { contextLimit } from './context-limits.ts'
 import { meterBudgetChars } from './trim-messages.ts'
+import { defaultModelProblem } from '../../shared/llm-catalogue.ts'
 import type { AnswerModel, AnswerTokens, CloudModel, CloudProvider, ModelChoices, ModelFallbackReason, PickableModel } from '../../shared/llm-catalogue.ts'
 import { log } from './log.ts'
 
@@ -169,6 +171,34 @@ export const defaultAnswerModel = (t: ModelTarget): AnswerModel => ({ id: t.mode
 /** A locked space keeps its documents on this network, so only a local provider that is on it qualifies. */
 const allowedWhenLocked = (p: CloudProvider) => p.kind === 'local' && isLocalEndpoint(p.baseURL)
 
+/** The models a monitor runs on: its own model or the default, never the thinking one. A global
+ *  monitor's model is the admin's choice for every subscriber, so it needs no access of theirs, and
+ *  must be local, so it never spends their budget. */
+export async function resolveMonitorModels(
+  monitor: { modelId: string | null; isGlobal: boolean }, userId: string, cloudAcknowledged: boolean,
+): Promise<ResolvedModels> {
+  const modelId = monitor.modelId ?? undefined
+  const pick = { userId, focusMode: 'balanced', locked: false, cloudAcknowledged } as const
+  const resolved = monitor.isGlobal && modelId ? await resolveAdminPick(pick, modelId) : await resolveTurnModels({ ...pick, modelId })
+  return { ...resolved, models: { ...resolved.models, thinking: resolved.models.chat } }
+}
+
+async function resolveAdminPick(pick: PickRequest, modelId: string): Promise<ResolvedModels> {
+  const resolved = await resolveTurnModels(pick)
+  const catalogue = await loadCatalogue()
+  const target = defaultModelProblem(catalogue, 'chat', modelId) ? null : cloudTarget(catalogue, modelId)
+  if (!target) return { ...resolved, fallback: { reason: 'unavailable', message: FALLBACK_MESSAGES.unavailable } }
+  const { onError, onTokens } = resolved.models.chat
+  const chat = { ...target, onError, onTokens }
+  return { ...resolved, models: { chat, flash: chat, thinking: chat }, cloud: target.entry, provider: target.source }
+}
+
+/** Whether a monitor may be set to a model: one its owner may pick, or for a global one any local chat model. */
+export async function monitorMayUse(modelId: string, owner: { userId: string } | 'global'): Promise<boolean> {
+  if (owner === 'global') return !defaultModelProblem(await loadCatalogue(), 'chat', modelId)
+  return (await pickableModels(owner.userId)).some(m => m.id === modelId && m.role !== 'thinking')
+}
+
 /** Checked before the turn only: one turn may overshoot by its own cost, bounded by its output caps. */
 function overSpend(userId: string, provider: CloudProvider, budget: number): ModelFallbackReason | null {
   if (userSpend(userId, provider.id) >= budget) return 'budget'
@@ -204,5 +234,5 @@ const toPickable = (m: CloudModel, p: CloudProvider, remaining: number | undefin
 export async function modelChoices(userId: string): Promise<ModelChoices> {
   const { flash, chat, thinking } = localTurnModels()
   const describe = (t: ModelTarget) => ({ model: displayName(t), budgetChars: meterBudgetChars(t.contextTokens) })
-  return { models: await pickableModels(userId), defaults: { flash: describe(flash), chat: describe(chat), thinking: describe(thinking) } }
+  return { models: await pickableModels(userId), defaults: { flash: describe(flash), chat: describe(chat), thinking: describe(thinking) }, attachmentSharePercent: (await contextLimit('attachment')).sharePercent }
 }
