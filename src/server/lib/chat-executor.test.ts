@@ -80,6 +80,17 @@ describe('monitor executor', () => {
     expect(sources[0]).toEqual({ title: 'Feed item', url: 'https://feed.example.com/a', content: 'News.' })
   })
 
+  test('more feed items than the model can hold are cut, and the prompt still reaches it', async () => {
+    const model = useModel([{ text: ['From the feed [1].'] }])
+    const feed = Array.from({ length: 300 }, (_, i) => ({ title: `Item ${i}`, url: `https://feed.example.com/${i}`, content: 'News. '.repeat(130) }))
+    const { content } = await run('exec-feed-large', 'balanced', 'Summarise the news', feed)
+    expect(content).toBe('From the feed [1].')
+    const request = JSON.stringify(model.requests[0])
+    expect(request).toContain('Summarise the news')
+    expect(request).toContain('https://feed.example.com/0')
+    expect(request).not.toContain('https://feed.example.com/299')
+  })
+
   test('thorough researches, then stores the writer\'s answer over deduped sources', async () => {
     const model = useModel([
       { toolCall: { id: 'c1', name: 'web_search', args: { queries: ['bee biology'] } } },

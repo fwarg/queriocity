@@ -66,6 +66,19 @@ describe('trimMessages', () => {
     expect(report.historyChars).toBeLessThan(200 * CHARS_PER_TOKEN)
   })
 
+  test('never drops the question to make room for the results injected after it', () => {
+    const exchange = (id: string, chars: number): ModelMessage[] => [
+      { role: 'assistant', content: [{ type: 'tool-call', toolCallId: id, toolName: 'web_search', input: {} }] },
+      { role: 'tool', content: [{ type: 'tool-result', toolCallId: id, toolName: 'web_search', output: { type: 'json', value: 'x'.repeat(chars) } }] },
+    ]
+    const history = [msg('user', 'q0'), msg('assistant', 'a1'), msg('user', 'q2'), ...exchange('one', 9000), ...exchange('two', 9000)]
+    for (const system of ['', 'y'.repeat(9000)]) {
+      const { messages, report } = trimMessages(history, 1000, system)
+      expect(messages).toEqual([history[2], history[5], history[6]])
+      expect(report).toMatchObject({ cut: 2, pinnedTruncated: false })
+    }
+  })
+
   test('keeps only the last message, pinned or not, when the system prompt alone exceeds the budget', () => {
     const { messages } = trimMessages(conversation(), 10, 'y'.repeat(400), new Set([0]))
     expect(labels(messages)).toEqual(['a9'])

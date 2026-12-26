@@ -48,23 +48,41 @@ const costOf = (m: ModelMessage) => estimate(JSON.stringify(m))
 const isToolExchange = (m: ModelMessage) =>
   m.role === 'tool' || (m.role === 'assistant' && Array.isArray(m.content) && m.content.some(p => p.type === 'tool-call'))
 
+/** Index of the message being answered: the last one, or the one before the tool exchanges injected
+ *  after it (pre-search results, prefetched pages). */
+function questionIndex(messages: ModelMessage[]): number {
+  let i = messages.length - 1
+  while (i > 0 && isToolExchange(messages[i])) i--
+  return i
+}
+
+/** The messages no trim may drop: the question, and the last message with the call it answers. */
+function untouchable(messages: ModelMessage[], question: number): Set<number> {
+  const last = messages.length - 1
+  const keep = new Set([question, last])
+  for (let i = last; i > question && messages[i].role === 'tool'; i--) keep.add(i - 1)
+  return keep
+}
+
 // Shared core: decides which oldest unpinned messages (plus any tool results orphaned by that)
 // must be dropped to fit `messages` within `maxTokens`, reserving `systemCost` tokens for
-// systemPrompt. Pinned messages are kept, shortened if they alone overflow; the last message is
-// always kept. Pure/sync. Used by both trimMessages (hard-drop) and compressMessages.
+// systemPrompt. Pinned messages are kept, shortened if they alone overflow; the question and the
+// last message are always kept. Pure/sync. Used by both trimMessages (hard-drop) and compressMessages.
 function splitForTrim(messages: ModelMessage[], maxTokens: number, systemPrompt: string, pinned = NO_PINS): TrimSplit {
   const systemCost = estimate(systemPrompt)
   const budget = maxTokens - systemCost
   const last = messages.length - 1
+  const question = questionIndex(messages)
+  const keep = untouchable(messages, question)
   const drop = new Set<number>()
   let current = messages
   if (budget <= 0) {
-    for (let i = 0; i < last; i++) drop.add(i)
+    for (let i = 0; i < last; i++) if (!keep.has(i)) drop.add(i)
   } else {
     const cost = messages.map(costOf)
     let total = cost.reduce((a, b) => a + b, 0)
     for (let i = 0; i < last && total > budget; i++) {
-      if (pinned.has(i)) continue
+      if (pinned.has(i) || keep.has(i)) continue
       drop.add(i)
       total -= cost[i]
       // A tool result is meaningless without the call it answers, but never drop the last message
@@ -78,14 +96,17 @@ function splitForTrim(messages: ModelMessage[], maxTokens: number, systemPrompt:
   const droppedIdx = [...drop].sort((a, b) => a - b)
   const kept = current.filter((_, i) => !drop.has(i))
   const dropped = droppedIdx.map(i => messages[i])
-  const report = reportFor(current, drop, droppedIdx, pinned, maxTokens, systemPrompt.length, current !== messages)
+  // A dropped page after the question does not move where the conversation begins.
+  const report = reportFor(current, drop, droppedIdx.filter(i => i < question), pinned, maxTokens, systemPrompt.length, current !== messages)
   return { kept, dropped, droppedIdx, systemCost, budget, report }
 }
 
-/** Shortens pinned messages, oldest first, by `excessTokens` in total. Returns a new array. */
+/** Shortens pinned messages, oldest first, by `excessTokens` in total. Returns a new array, or
+ *  `messages` itself when nothing could be shortened. */
 function shortenPinned(messages: ModelMessage[], pinned: ReadonlySet<number>, last: number, excessTokens: number): ModelMessage[] {
   let excessChars = excessTokens * CHARS_PER_TOKEN
   const out = [...messages]
+  let changed = false
   for (const i of [...pinned].sort((a, b) => a - b)) {
     const m = out[i]
     if (i >= last || excessChars <= 0 || !m || typeof m.content !== 'string') continue
@@ -93,8 +114,9 @@ function shortenPinned(messages: ModelMessage[], pinned: ReadonlySet<number>, la
     if (cut <= 0) continue
     out[i] = { ...m, content: m.content.slice(0, m.content.length - cut) + TRUNCATED_NOTE } as ModelMessage
     excessChars -= cut
+    changed = true
   }
-  return out
+  return changed ? out : messages
 }
 
 function reportFor(

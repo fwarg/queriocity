@@ -16,7 +16,8 @@ import { log } from './log.ts'
 export const MONITOR_MODES = ['balanced', 'thorough'] as const
 export type MonitorMode = typeof MONITOR_MODES[number]
 
-const MONITOR_TIMEOUT_MS = 300_000
+// Nobody is waiting on a monitor, and a local model can need minutes just to read a large news digest.
+const MONITOR_TIMEOUT_MS = 900_000
 const MONITOR_MAX_STEPS = 6
 
 /** Run a single-message chat non-interactively and save the session to DB. */

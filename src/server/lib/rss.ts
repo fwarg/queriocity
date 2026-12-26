@@ -132,6 +132,8 @@ export async function fetchSelectedFeeds(sourceNames: string[], charsBudget = 50
     if (!entry) return Promise.resolve<SearchResult[]>([])
     return fetchFeedItems(entry.source, entry.region, itemsPerFeed, contentChars)
   })
-  const results = await Promise.all(tasks)
-  return results.flat()
+  const batches = await Promise.all(tasks)
+  // Every feed's newest item first, then every feed's second: a later cut to fit the context
+  // window then costs each feed its oldest items, not the last feeds all of theirs.
+  return Array.from({ length: itemsPerFeed }, (_, i) => batches.flatMap(b => b.slice(i, i + 1))).flat()
 }

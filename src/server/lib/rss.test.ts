@@ -71,6 +71,14 @@ describe('reading several feeds', () => {
     expect(await fetchSelectedFeeds([])).toEqual([])
   })
 
+  test('the newest of every feed comes before the second of any', async () => {
+    feeds[A.rss] = feed(3)
+    feeds[B.rss] = feed(2)
+    const items = await fetchSelectedFeeds([A.name, B.name])
+    expect(items.map(i => i.title)).toEqual(['Item 0', 'Item 0', 'Item 1', 'Item 1', 'Item 2'])
+    expect(items[1].content).toContain(B.name)
+  })
+
   test('the budget sets how many items and how much of each', async () => {
     feeds[A.rss] = feeds[B.rss] = feed(20)
     const sizes = async (budget: number) => (await fetchSelectedFeeds([A.name, B.name], budget)).map(i => body(i.content!).length)
