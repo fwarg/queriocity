@@ -60,6 +60,8 @@ describe('recipes', () => {
     const updated = await call(`/${created.id}`, { method: 'PATCH', body: { instructionNoteIds: [] } })
     expect([updated.instructions, updated.examples, updated.settings, updated.name]).toEqual([[], [], { collectionMode: 'whole' }, 'House style'])
     expect(updated.instructionText).toBe('No bullet lists.')
+    // A partial PATCH must not apply the create schema's default mode.
+    expect(updated.suggestedMode).toBe('thorough')
     expect((await call(`/${created.id}`, { method: 'PATCH', body: { instructionText: '' } })).instructionText).toBe('')
     expect((await call('', { as: STRANGER })).length).toBe(0)
   })

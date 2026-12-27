@@ -33,6 +33,10 @@ describe('changing the password', () => {
   test('needs credentials, the current password and a strong new one', async () => {
     expect((await (await change(OLD, NEW)).json()).code).toBe('no_credentials')
     await db.insert(authCredentials).values({ userId: 'usr-owner', email: 'usr-owner@example.com', passwordHash: await hashPassword(OLD), mustChangePassword: true })
+    // While the temporary password is set, only the password route is usable.
+    const blocked = await owner('GET', '/users/settings')
+    expect(blocked.status).toBe(403)
+    expect((await blocked.json()).code).toBe('password_change_required')
     expect((await change(OLD, 'weak')).status).toBe(400)
     const wrong = await change('Not-it-1', NEW)
     expect(wrong.status).toBe(401)

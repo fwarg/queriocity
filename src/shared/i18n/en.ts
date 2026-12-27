@@ -984,6 +984,7 @@ export const en = {
   'error.invite_email_mismatch': 'Invite is for a different email address',
   'error.no_credentials': 'No credentials for this account',
   'error.wrong_password': 'Current password is incorrect',
+  'error.password_change_required': 'You must change your temporary password before continuing.',
   'error.image_locked': 'Image generation is unavailable in a locked chat — it would send the prompt to the diffusion server.',
   'error.monitor_space_locked': 'Not run: the monitor\'s space is locked, and a monitor searches the web.',
   'error.monitor_model_refused': 'That model cannot be used for this monitor. Choose another.',

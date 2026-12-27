@@ -18,19 +18,30 @@ export const monitorsRouter = new Hono<AppEnv>()
 
 monitorsRouter.use('*', authMiddleware)
 
-const monitorBody = z.object({
+/** Fields shared by create and update. Defaults live on the create schema only: Zod keeps a
+ *  field's default after `.partial()`, so a partial PATCH would reset omitted fields to them. */
+const monitorFields = {
   name: z.string().min(1).max(100),
   promptText: z.string().min(1).max(MONITOR_PROMPT_MAX),
-  focusMode: z.enum(MONITOR_MODES).default('balanced'),
+  focusMode: z.enum(MONITOR_MODES),
   intervalMinutes: z.number().int().min(60),
-  keepCount: z.number().int().min(1).max(20).default(3),
+  keepCount: z.number().int().min(1).max(20),
   preferredHour: z.number().int().min(0).max(23).nullable().optional(),
   timezone: z.string().nullable().optional(),
   spaceId: z.string().nullable().optional(),
-  enabled: z.boolean().default(true),
+  enabled: z.boolean(),
   feedSources: z.array(z.string()).nullable().optional(),
   modelId: z.string().regex(CATALOGUE_ID_RE).nullable().optional(),
+}
+
+const monitorBody = z.object({
+  ...monitorFields,
+  focusMode: monitorFields.focusMode.default('balanced'),
+  keepCount: monitorFields.keepCount.default(3),
+  enabled: monitorFields.enabled.default(true),
 })
+
+const monitorPatchBody = z.object(monitorFields).partial()
 
 const MODEL_REFUSED = { error: 'That model cannot be used for this monitor.', code: 'monitor_model_refused' }
 
@@ -105,7 +116,7 @@ monitorsRouter.post('/global', zValidator('json', monitorBody), async (c) => {
 })
 
 // Admin: update global monitor — must be before /:id
-monitorsRouter.patch('/global/:id', zValidator('json', monitorBody.partial()), async (c) => {
+monitorsRouter.patch('/global/:id', zValidator('json', monitorPatchBody), async (c) => {
   if (c.get('userRole') !== 'admin') return c.json({ error: 'Forbidden' }, 403)
 
   const id = c.req.param('id')
@@ -119,8 +130,9 @@ monitorsRouter.patch('/global/:id', zValidator('json', monitorBody.partial()), a
   const now = new Date()
   const newInterval = body.intervalMinutes ?? monitor.intervalMinutes
   const newHour = body.preferredHour !== undefined ? body.preferredHour : monitor.preferredHour
-  const newTz = body.timezone !== undefined ? (body.timezone ?? null) : monitor.timezone
-  const scheduleChanged = body.intervalMinutes !== undefined || body.preferredHour !== undefined || body.timezone !== undefined
+  const newTz = body.timezone !== undefined ? (body.timezone ?? null) : (monitor.timezone ?? null)
+  const scheduleChanged = body.intervalMinutes !== undefined || body.preferredHour !== undefined
+    || newTz !== (monitor.timezone ?? null)
   const nextRunAt = scheduleChanged ? computeNextRunAt(newInterval, newHour, newTz, now, true) : undefined
 
   const { feedSources: fsSrcG, ...restG } = body
@@ -190,7 +202,8 @@ monitorsRouter.post('/', zValidator('json', monitorBody), async (c) => {
   const now = new Date()
   const id = randomUUID()
   const userRow = await db.select({ settings: users.settings }).from(users).where(eq(users.id, userId)).get()
-  const tz = parseSettings(userRow?.settings ?? '{}').timezone ?? null
+  const userTz = parseSettings(userRow?.settings ?? '{}').timezone || null
+  const tz = body.timezone !== undefined ? (body.timezone ?? null) : userTz
   const nextRunAt = computeNextRunAt(body.intervalMinutes, body.preferredHour, tz, now, true)
 
   await db.insert(monitors).values({
@@ -219,7 +232,7 @@ monitorsRouter.post('/', zValidator('json', monitorBody), async (c) => {
 })
 
 // Update own monitor
-monitorsRouter.patch('/:id', zValidator('json', monitorBody.partial()), async (c) => {
+monitorsRouter.patch('/:id', zValidator('json', monitorPatchBody), async (c) => {
   const userId = c.get('userId')
   const id = c.req.param('id')
   const body = c.req.valid('json')
@@ -241,18 +254,17 @@ monitorsRouter.patch('/:id', zValidator('json', monitorBody.partial()), async (c
   const now = new Date()
   const newInterval = body.intervalMinutes ?? monitor.intervalMinutes
   const newHour = body.preferredHour !== undefined ? body.preferredHour : monitor.preferredHour
+  const newTz = body.timezone !== undefined ? (body.timezone ?? null) : (monitor.timezone ?? null)
   const scheduleChanged = body.intervalMinutes !== undefined || body.preferredHour !== undefined
-  let nextRunAt: Date | undefined
-  const userRow = await db.select({ settings: users.settings }).from(users).where(eq(users.id, userId)).get()
-  const tz = parseSettings(userRow?.settings ?? '{}').timezone ?? null
-  if (scheduleChanged) {
-    nextRunAt = computeNextRunAt(newInterval, newHour, tz, now, true)
-  }
+    || newTz !== (monitor.timezone ?? null)
+  const nextRunAt = scheduleChanged
+    ? computeNextRunAt(newInterval, newHour, newTz, now, true)
+    : undefined
 
   const { feedSources: fsSrc, spaceId: spSrc, ...rest } = body
   await db.update(monitors).set({
     ...rest,
-    timezone: tz,
+    timezone: newTz,
     spaceId: spSrc !== undefined ? (spSrc ?? null) : undefined,
     feedSources: fsSrc !== undefined ? (fsSrc?.length ? JSON.stringify(fsSrc) : null) : undefined,
     ...(nextRunAt ? { nextRunAt } : {}),

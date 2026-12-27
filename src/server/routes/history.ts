@@ -22,8 +22,14 @@ historyRouter.use('*', authMiddleware)
 
 historyRouter.get('/', async (c) => {
   const userId = c.get('userId')
-  const limit = Math.min(parseInt(c.req.query('limit') ?? '50'), 200)
-  const offset = parseInt(c.req.query('offset') ?? '0')
+  // Unparseable values fall back to the defaults; negative values would otherwise turn into
+  // SQLite's `LIMIT -1` (no limit) or an invalid offset.
+  const intParam = (raw: string | undefined, fallback: number): number => {
+    const n = parseInt(raw ?? '', 10)
+    return Number.isNaN(n) ? fallback : n
+  }
+  const limit = Math.min(Math.max(intParam(c.req.query('limit'), 50), 1), 200)
+  const offset = Math.max(intParam(c.req.query('offset'), 0), 0)
   const sort = c.req.query('sort') === 'created' ? 'created' : 'updated'
   const orderCol = sort === 'created' ? chatSessions.createdAt : chatSessions.updatedAt
   // Optional server-side space filter. Without it the caller can only narrow whatever page it

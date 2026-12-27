@@ -206,6 +206,7 @@ export async function extractMemoriesPostHoc(
   userContent: string,
   assistantContent: string,
   turnSources: RankableSource[] = [],
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!userContent.trim()) return
   const t0 = performance.now()
@@ -222,7 +223,9 @@ export async function extractMemoriesPostHoc(
     system: EXTRACT_SYSTEM,
     prompt: combined.slice(-maxChars),
     maxOutputTokens: 600,
+    abortSignal: signal,
   })
+  if (signal?.aborted) return
 
   const mapped = result.text.split('\n')
     .map(l => l.replace(/^-\s*/, '').trim())

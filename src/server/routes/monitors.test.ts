@@ -83,6 +83,18 @@ describe('a private monitor', () => {
     expect((await owner('POST', '/monitors', { ...BODY, intervalMinutes: 59 })).status).toBe(400)
   })
 
+  test('a partial edit keeps omitted fields and honors an explicit timezone', async () => {
+    const { id } = await created(owner, '/monitors', {
+      focusMode: 'thorough', keepCount: 5, preferredHour: 8, timezone: 'UTC',
+    })
+    expect((await owner('PATCH', `/monitors/${id}`, { name: 'Renamed' })).status).toBe(200)
+    expect(await stored(id)).toMatchObject({
+      name: 'Renamed', focusMode: 'thorough', keepCount: 5, enabled: true, timezone: 'UTC',
+    })
+    expect((await owner('PATCH', `/monitors/${id}`, { timezone: 'Europe/Stockholm' })).status).toBe(200)
+    expect((await stored(id))?.timezone).toBe('Europe/Stockholm')
+  })
+
   test('is not put in a locked space or in someone else\'s', async () => {
     expect((await other('POST', '/monitors', { ...BODY, spaceId: 'mon-open' })).status).toBe(404)
     expect((await owner('POST', '/monitors', { ...BODY, spaceId: 'mon-locked' })).status).toBe(409)

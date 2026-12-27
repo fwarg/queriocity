@@ -196,6 +196,7 @@ export async function suggestUserMemories(
   userId: string,
   sessionLimit: number = SUGGEST_SESSION_LIMIT,
   onProgress?: (done: number, total: number) => void,
+  signal?: AbortSignal,
 ): Promise<string[]> {
   const limit = Math.min(SUGGEST_SESSION_MAX, Math.max(1, Math.floor(sessionLimit) || SUGGEST_SESSION_LIMIT))
   // Monitor-run sessions are excluded on the same rule the chat list uses: they are scheduled
@@ -225,6 +226,7 @@ export async function suggestUserMemories(
   let rejectedTopical = 0
 
   for (let i = 0; i < sessions.length; i++) {
+    if (signal?.aborted) return []
     onProgress?.(i + 1, sessions.length)
     const msgs = await db.select().from(messages).where(eq(messages.sessionId, sessions[i].id))
     if (!msgs.length) continue
@@ -237,6 +239,7 @@ export async function suggestUserMemories(
         system: PROFILE_SYSTEM,
         prompt: conversation.slice(0, SUGGEST_CONVERSATION_CHARS),
         maxOutputTokens: 200,
+        abortSignal: signal,
       })
       const lines = result.text.split('\n')
         .map(l => l.replace(/^[-*]\s*/, '').trim())
@@ -248,6 +251,7 @@ export async function suggestUserMemories(
       })
       if (kept.length) perSession.push(kept.slice(0, SUGGEST_PER_SESSION))
     } catch (e) {
+      if (signal?.aborted) return []
       log.error(`  [memory] suggestion scan failed for session ${sessions[i].id.slice(0, 8)}:`, e)
     }
   }

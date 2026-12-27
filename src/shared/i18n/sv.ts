@@ -980,6 +980,7 @@ export const sv: Catalog = {
   'error.invite_email_mismatch': 'Inbjudan gäller en annan e-postadress',
   'error.no_credentials': 'Det finns inga inloggningsuppgifter för det här kontot',
   'error.wrong_password': 'Nuvarande lösenord är fel',
+  'error.password_change_required': 'Du måste byta ditt tillfälliga lösenord innan du fortsätter.',
   'error.image_locked': 'Bildgenerering är inte tillgänglig i en låst chatt — den skulle skicka beskrivningen till bildservern.',
   'error.monitor_space_locked': 'Kördes inte: bevakningens utrymme är låst, och en bevakning söker på webben.',
   'error.monitor_model_refused': 'Modellen kan inte användas för den här bevakningen. Välj en annan.',

@@ -5,7 +5,8 @@ import '../lib/test-support/test-env.ts'
 
 import { describe, test, expect, beforeAll } from 'bun:test'
 import { Hono } from 'hono'
-import { db, users } from '../lib/db.ts'
+import { db, users, monitors } from '../lib/db.ts'
+import { eq } from 'drizzle-orm'
 import { usersRouter } from './users.ts'
 import { signToken, AUTH_COOKIE } from '../lib/auth.ts'
 
@@ -34,5 +35,25 @@ describe('theme setting', () => {
 
   test('rejects an unknown theme', async () => {
     expect((await patch({ theme: 'sepia' })).status).toBe(400)
+  })
+
+  test('reschedules private monitors that inherit the user timezone', async () => {
+    const now = new Date()
+    const base = {
+      userId: 'themeu', name: 'Daily', promptText: 'What changed?', focusMode: 'balanced',
+      // Disabled so the scheduler used by other test files never picks these up.
+      intervalMinutes: 1440, keepCount: 3, preferredHour: 8, enabled: false,
+      isGlobal: false, createdAt: now, updatedAt: now,
+    }
+    await db.insert(monitors).values([
+      { ...base, id: 'tz-inherited', timezone: null, nextRunAt: new Date(now.getTime() - 60_000) },
+      { ...base, id: 'tz-explicit', timezone: 'UTC', nextRunAt: new Date(now.getTime() - 60_000) },
+    ])
+    expect((await patch({ timezone: 'Europe/Stockholm' })).status).toBe(200)
+    const inherited = await db.select().from(monitors).where(eq(monitors.id, 'tz-inherited')).get()
+    const explicit = await db.select().from(monitors).where(eq(monitors.id, 'tz-explicit')).get()
+    expect(inherited?.timezone).toBe('Europe/Stockholm')
+    expect(inherited!.nextRunAt!.getTime()).toBeGreaterThan(now.getTime() - 60_000)
+    expect(explicit?.timezone).toBe('UTC')
   })
 })

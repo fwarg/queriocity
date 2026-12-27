@@ -38,6 +38,7 @@ import { useModelPicker } from './hooks/useModelPicker.ts'
 import { useChatSearch } from './hooks/useChatSearch.ts'
 import { useChatHistory, type Session } from './hooks/useChatHistory.ts'
 import { useAuth } from './hooks/useAuth.ts'
+import { ForcePasswordChange } from './components/ForcePasswordChange.tsx'
 import { useUserPreferences } from './hooks/useUserPreferences.ts'
 import { useT } from './lib/i18n.tsx'
 import { DEFAULT_THEME } from '@shared/theme.ts'
@@ -56,6 +57,7 @@ export default function App() {
   const confirm = useConfirm()
   const openGuide = useGuide()
   const { authView, setAuthView, currentUser, setCurrentUser, inviteToken, signedIn, signOut } = useAuth()
+  const mustChangePassword = currentUser?.mustChangePassword === true
   useUserPreferences(currentUser)
 
   const [focusMode, setFocusMode] = useState<'flash' | 'balanced' | 'thorough' | 'image'>('balanced')
@@ -95,7 +97,7 @@ export default function App() {
   const [spaceError, setSpaceError] = useState<string | null>(null)
   /** A list the user is looking at could not be fetched: said, rather than shown empty or stale. */
   const loadFailed = useCallback((err: unknown) => setSpaceError(errorMessage(t, err, t('common.loadFailed'))), [t])
-  const history = useChatHistory({ userId: currentUser?.id, onError: loadFailed })
+  const history = useChatHistory({ userId: currentUser && !mustChangePassword ? currentUser.id : undefined, onError: loadFailed })
   const { sessions, setSessions } = history
   const [monitorCount, setMonitorCount] = useState(0)
   const [isMonitorSession, setIsMonitorSession] = useState(false)
@@ -179,7 +181,7 @@ export default function App() {
   const modelPicker = useModelPicker({
     focusMode,
     locked: turnLocked,
-    enabled: !!currentUser,
+    enabled: !!currentUser && !mustChangePassword,
     useThinking: currentUser?.settings?.useThinking === true,
     cloudConsent,
   })
@@ -563,10 +565,10 @@ export default function App() {
   // answers, splits and the server side, none of which pass through these views.
   // The user's library, spaces and monitor count: on sign-in, and on a session restored at load.
   useEffect(() => {
-    if (!currentUser) return
+    if (!currentUser || mustChangePassword) return
     reloadFiles()
     fetchMonitors().then(ms => setMonitorCount(ms.length)).catch(loadFailed)
-  }, [currentUser?.id])
+  }, [currentUser?.id, mustChangePassword])
   useEffect(() => { if (view === 'files' || view === 'explore') reloadFiles() }, [view, reloadFiles])
   const tagCount = useMemo(() => new Set(files.flatMap(f => f.tags)).size, [files])
 
@@ -593,6 +595,13 @@ export default function App() {
       />
     )
   }
+  if (currentUser?.mustChangePassword) {
+    return (
+      <ForcePasswordChange
+        onChanged={() => setCurrentUser(u => u ? { ...u, mustChangePassword: false } : u)}
+      />
+    )
+  }
 
   return (
     <>
@@ -604,17 +613,6 @@ export default function App() {
       />
     )}
     <div className="flex h-screen">
-      {currentUser?.mustChangePassword && !showSettings && (
-        <div className="fixed top-0 inset-x-0 z-50 bg-amber-900/90 text-amber-100 text-sm px-4 py-2 flex items-center justify-center gap-3">
-          <span>{t('auth.tempPasswordBanner')}</span>
-          <button
-            onClick={() => setShowSettings(true)}
-            className="px-2 py-0.5 rounded bg-amber-700 hover:bg-amber-600 text-xs font-medium"
-          >
-            {t('settings.changePassword')}
-          </button>
-        </div>
-      )}
       {showSettings && currentUser && (
         <SettingsPanel
           customPrompt={currentUser.settings?.customPrompt ?? ''}

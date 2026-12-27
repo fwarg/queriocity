@@ -20,6 +20,7 @@ export type ErrorCode =
   // Password change
   | 'no_credentials'
   | 'wrong_password'
+  | 'password_change_required'
   // One message: refused before the turn starts
   | 'image_locked'
   // Monitors
