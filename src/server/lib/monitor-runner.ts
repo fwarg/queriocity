@@ -1,5 +1,5 @@
 import { db, monitors, monitorSubscriptions, monitorRuns, chatSessions, messages, users, parseSettings } from './db.ts'
-import { eq, and, lte, desc, count } from 'drizzle-orm'
+import { eq, and, lte, desc } from 'drizzle-orm'
 import { randomUUID } from 'crypto'
 import { executeChatAndSave } from './chat-executor.ts'
 import { contextLimitChars } from './context-limits.ts'
@@ -8,6 +8,8 @@ import { fetchSelectedFeeds, maxArticleAgeDays } from './rss.ts'
 import { isSpaceLocked } from './space-lock.ts'
 import type { SearchResult } from './search/index.ts'
 import { log } from './log.ts'
+import { deindexSession } from './chat-indexer.ts'
+import { deleteSessionImages } from './image-store.ts'
 
 /** Convert a preferred hour in a given IANA timezone on the same calendar day as `near` to UTC. */
 function localHourToUTC(hour: number, tz: string, near: Date): Date {
@@ -202,13 +204,15 @@ async function pruneRuns(monitorId: string, userId: string, keepCount: number): 
 
   const toDelete = runs.slice(keepCount)
   for (const run of toDelete) {
-    const msgCount = await db.select({ n: count() }).from(messages).where(eq(messages.sessionId, run.sessionId)).get()
-    if ((msgCount?.n ?? 0) > 2) {
+    const msgs = await db.select({ content: messages.content }).from(messages).where(eq(messages.sessionId, run.sessionId))
+    if (msgs.length > 2) {
       // User added follow-ups — keep the session (it becomes a regular chat) but drop the run record
       await db.delete(monitorRuns).where(eq(monitorRuns.id, run.id))
     } else {
+      deindexSession(run.sessionId)
       await db.delete(monitorRuns).where(eq(monitorRuns.id, run.id))
       await db.delete(chatSessions).where(eq(chatSessions.id, run.sessionId))
+      await deleteSessionImages(msgs.map(m => m.content)).catch(e => log.error('[image] cleanup failed:', e))
     }
   }
 }

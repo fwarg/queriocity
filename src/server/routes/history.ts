@@ -6,12 +6,13 @@ import { HISTORY_SEARCH_MAX } from '../../shared/limits.ts'
 import { z } from 'zod'
 import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
 import { COLLECTION_HOLDS_NO_CHATS } from '../lib/ownership.ts'
-import { extractMemoriesPostHoc, retroExtractionInputs } from '../lib/memory/index.ts'
+import { deleteSessionAutoMemories, extractMemoriesPostHoc, extractMemoryFacts, replaceExtractedMemories, retroExtractionInputs } from '../lib/memory/index.ts'
 import { deleteSessionImages } from '../lib/image-store.ts'
 import { canMoveChat } from '../lib/space-lock.ts'
 import { deindexContent, deindexSession, indexSession } from '../lib/chat-indexer.ts'
 import { parseLockedBy } from '../lib/files/confidential.ts'
 import { discardRun } from '../lib/stream-buffer.ts'
+import { rateLimitByUser, suggestLimiter } from '../lib/rate-limit.ts'
 import { feedbackFor, setFeedback, deleteFeedback } from '../lib/feedback.ts'
 import { FEEDBACK_REASONS, FEEDBACK_COMMENT_MAX } from '../../shared/feedback.ts'
 import { log } from '../lib/log.ts'
@@ -181,7 +182,7 @@ historyRouter.delete('/:id/messages', zValidator('json', z.object({ ids: z.array
   return c.json({ ok: true })
 })
 
-historyRouter.patch('/:id', zValidator('json', z.object({
+historyRouter.patch('/:id', rateLimitByUser(suggestLimiter, 'history-update'), zValidator('json', z.object({
   title: z.string().min(1).max(200).optional(),
   spaceId: z.string().uuid().nullable().optional(),
 })), async (c) => {
@@ -223,7 +224,7 @@ historyRouter.patch('/:id', zValidator('json', z.object({
     const autoMemoriesFilter = and(eq(spaceMemories.sessionId, id), ne(spaceMemories.source, 'manual'))
     if (body.spaceId === null) {
       deindexSession(id)
-      await db.delete(spaceMemories).where(autoMemoriesFilter)
+      await deleteSessionAutoMemories(id)
     } else if (session.spaceId) {
       // Moving between spaces — chat_chunks join through chat_sessions so no reindex needed
       await db.update(spaceMemories).set({ spaceId: body.spaceId }).where(autoMemoriesFilter)
@@ -242,7 +243,7 @@ historyRouter.patch('/:id', zValidator('json', z.object({
   return c.json({ ok: true })
 })
 
-historyRouter.post('/:id/recreate-memories', async (c) => {
+historyRouter.post('/:id/recreate-memories', rateLimitByUser(suggestLimiter, 'history-recreate-memories'), async (c) => {
   const userId = c.get('userId')
   const id = c.req.param('id')
 
@@ -251,15 +252,22 @@ historyRouter.post('/:id/recreate-memories', async (c) => {
 
   if (!session) return c.json({ error: 'Not found' }, 404)
   if (!session.spaceId) return c.json({ error: 'Chat is not in a space' }, 400)
-
-  await db.delete(spaceMemories).where(and(eq(spaceMemories.sessionId, id), ne(spaceMemories.source, 'manual')))
+  const spaceId = session.spaceId
 
   const msgs = await db.select().from(messages).where(eq(messages.sessionId, id))
   const { userContent, assistantContent, sources } = retroExtractionInputs(msgs)
-  if (userContent) {
-    extractMemoriesPostHoc(session.spaceId, id, userContent, assistantContent, sources)
-      .catch(e => log.error('[memory] recreate extraction failed:', e))
-  }
+  // Extract first, and replace only once extraction succeeds, so a failed/aborted run leaves the
+  // existing memories intact instead of deleting them before the replacement exists.
+  void (async () => {
+    try {
+      const facts = userContent.trim()
+        ? await extractMemoryFacts(userContent, assistantContent, sources)
+        : []
+      await replaceExtractedMemories(spaceId, [{ sessionId: id, facts }], { sessionId: id })
+    } catch (e) {
+      log.error('[memory] recreate extraction failed:', e)
+    }
+  })()
   indexSession(id).catch(e => log.error('[chat-index] reindex failed:', e))
 
   return c.json({ ok: true })
@@ -278,7 +286,7 @@ historyRouter.delete('/:id', async (c) => {
 
   const msgs = await db.select({ content: messages.content }).from(messages).where(eq(messages.sessionId, id))
   deindexSession(id)
-  await db.delete(spaceMemories).where(and(eq(spaceMemories.sessionId, id), ne(spaceMemories.source, 'manual')))
+  await deleteSessionAutoMemories(id)
   await db.delete(chatSessions).where(eq(chatSessions.id, id))
   deleteSessionImages(msgs.map(m => m.content)).catch(e => log.error('[image] cleanup failed:', e))
 

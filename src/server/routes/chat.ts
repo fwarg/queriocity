@@ -29,7 +29,7 @@ import { ownsSpace, sessionOwnership } from '../lib/ownership.ts'
 import { isSpaceLocked } from '../lib/space-lock.ts'
 import { rateLimitByUser, chatLimiter, suggestLimiter } from '../lib/rate-limit.ts'
 import {
-  startRun, getRun, appendEvent, finishRun, waitForEvents,
+  startRun, getRun, appendEvent, finishRun, waitForEvents, lastEventId,
   scheduleAbandon, cancelAbandon, stopRun, awaitApproval, settleApproval, approvalTimeLeft,
   APPROVAL_TIMEOUT_MS, type LiveRun,
 } from '../lib/stream-buffer.ts'
@@ -175,32 +175,37 @@ chatRouter.get('/resume/:sessionId', async (c) => {
   if (!run || run.userId !== userId) return c.json({ error: 'No resumable run' }, 404)
 
   cancelAbandon(run)
-  let index = Math.max(0, parseInt(c.req.query('from') ?? '0', 10) || 0)
-  log.debug(`  [stream] client resumed session ${sessionId} from event ${index}/${run.events.length}`)
+  const from = Math.max(0, parseInt(c.req.query('from') ?? '0', 10) || 0)
+  let nextId = Math.max(from + 1, run.firstEventId)
+  log.debug(`  [stream] client resumed session ${sessionId} from event ${from}/${lastEventId(run)}`)
 
   c.header('X-Accel-Buffering', 'no')
   return streamSSE(c, async (stream) => {
     await flushPreamble(stream)
     c.req.raw.signal.addEventListener('abort', () => scheduleAbandon(run))
     while (true) {
-      while (index < run.events.length) {
-        await stream.writeSSE({ data: run.events[index], id: String(index + 1) })
-        index++
+      // Old payloads may have been trimmed to keep memory bounded; resume from the earliest retained.
+      if (nextId < run.firstEventId) nextId = run.firstEventId
+      const last = lastEventId(run)
+      while (nextId <= last) {
+        const data = run.events[nextId - run.firstEventId]
+        await stream.writeSSE({ data, id: String(nextId) })
         // A replayed approval prompt carries the timeout it was created with, but the server's
         // clock has been running the whole time. Correct the countdown for any still parked;
         // ones already settled replay their approval_closed event and need nothing.
-        const pending = JSON.parse(run.events[index - 1]) as { type?: string; id?: string }
+        const pending = JSON.parse(data) as { type?: string; id?: string }
         if (pending.type === 'approval' && pending.id) {
           const left = approvalTimeLeft(run, pending.id)
           if (left !== null) {
             await writeEvent(stream, { type: 'approval_time', id: pending.id, timeoutMs: left })
           }
         }
+        nextId++
       }
       if (run.done) break
       // Returns early on a new event; the timeout doubles as the keepalive tick.
-      await waitForEvents(run, index, KEEPALIVE_INTERVAL_MS)
-      if (index >= run.events.length && !run.done) {
+      await waitForEvents(run, nextId - 1, KEEPALIVE_INTERVAL_MS)
+      if (nextId > lastEventId(run) && !run.done) {
         await writeEvent(stream, { type: 'ping' })
       }
     }

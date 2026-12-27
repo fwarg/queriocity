@@ -13,6 +13,7 @@ import { MONITOR_MODES } from '../lib/chat-executor.ts'
 import { monitorMayUse } from '../lib/cloud-models.ts'
 import { CATALOGUE_ID_RE } from '../../shared/llm-catalogue.ts'
 import { epochSeconds } from '../lib/epoch.ts'
+import { rateLimitByUser, chatLimiter } from '../lib/rate-limit.ts'
 
 export const monitorsRouter = new Hono<AppEnv>()
 
@@ -288,7 +289,7 @@ monitorsRouter.delete('/:id', async (c) => {
 })
 
 // Start a run now, in the background; the list reports when it is done
-monitorsRouter.post('/:id/run', async (c) => {
+monitorsRouter.post('/:id/run', rateLimitByUser(chatLimiter, 'monitor-run'), async (c) => {
   const userId = c.get('userId')
   const id = c.req.param('id')
 

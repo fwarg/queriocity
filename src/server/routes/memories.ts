@@ -1,11 +1,11 @@
 import { Hono } from 'hono'
 import { db, sqlite, spaces, spaceMemories, spaceFiles, uploadedFiles, chatSessions, messages } from '../lib/db.ts'
-import { eq, and, ne, sql } from 'drizzle-orm'
+import { eq, and, sql } from 'drizzle-orm'
 import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
 import { COLLECTION_HOLDS_NO_CHATS } from '../lib/ownership.ts'
-import { getSpaceMemories, saveMemory, compactSpaceMemories, extractMemoriesPostHoc, retroExtractionInputs, embedMemory, deleteMemoryEmbeddings } from '../lib/memory/index.ts'
+import { getSpaceMemories, saveMemory, compactSpaceMemories, extractMemoryFacts, replaceExtractedMemories, retroExtractionInputs, embedMemory, deleteMemoryEmbeddings } from '../lib/memory/index.ts'
 import { getNumberSetting } from '../lib/db.ts'
 import { indexSession } from '../lib/chat-indexer.ts'
 import { generateText } from 'ai'
@@ -162,32 +162,36 @@ memoriesRouter.post('/:spaceId/recreate-memories', rateLimitByUser(suggestLimite
 
   return sseResponse('recreate-memories', async (send, signal) => {
     if (signal.aborted) return
-    // Delete all auto-extracted memories, keep manual and always-keep ones
-    const discarded = (await getSpaceMemories(spaceId))
-      .filter(m => m.source !== 'manual' && !m.alwaysKeep)
-      .map(m => m.id)
-    await db.delete(spaceMemories).where(and(
-      eq(spaceMemories.spaceId, spaceId),
-      ne(spaceMemories.source, 'manual'),
-      eq(spaceMemories.alwaysKeep, false),
-    ))
-    deleteMemoryEmbeddings(discarded)
-
     let errors = 0
+    const batches: Array<{ sessionId: string; facts: Awaited<ReturnType<typeof extractMemoryFacts>> }> = []
     for (let i = 0; i < chats.length; i++) {
       if (signal.aborted) return
       send({ processing: i + 1, total })
       const session = chats[i]
-      const msgs = await db.select().from(messages).where(eq(messages.sessionId, session.id))
-      const { userContent, assistantContent, sources } = retroExtractionInputs(msgs)
-      if (userContent.trim()) {
-        try {
-          await extractMemoriesPostHoc(spaceId, session.id, userContent, assistantContent, sources, signal)
-        } catch (e) {
-          if (signal.aborted) return
-          log.error(`  [recreate] extraction failed for session ${session.id.slice(0, 8)}:`, e)
-          errors++
-        }
+      try {
+        const msgs = await db.select().from(messages).where(eq(messages.sessionId, session.id))
+        const { userContent, assistantContent, sources } = retroExtractionInputs(msgs)
+        const facts = userContent.trim()
+          ? await extractMemoryFacts(userContent, assistantContent, sources, signal)
+          : []
+        if (signal.aborted) return
+        batches.push({ sessionId: session.id, facts })
+      } catch (e) {
+        if (signal.aborted) return
+        log.error(`  [recreate] extraction failed for session ${session.id.slice(0, 8)}:`, e)
+        errors++
+      }
+    }
+    if (signal.aborted) return
+    // Keep the old memories unless every extraction succeeded; replacement itself is rolled back
+    // on failure or abort, so a transient error never leaves the space with fewer memories.
+    if (errors === 0) {
+      try {
+        await replaceExtractedMemories(spaceId, batches, { signal })
+      } catch (e) {
+        if (signal.aborted) return
+        log.error('  [recreate] replacement failed:', e)
+        errors++
       }
     }
     send({ done: true, total, errors })
