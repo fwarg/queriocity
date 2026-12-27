@@ -96,7 +96,8 @@ describe('useChat', () => {
     api.routes['POST /api/chat'] = () => { throw new TypeError('Failed to fetch') }
     await act(async () => { await result.current.submit('Hello?') })
     expect(contents(result.current.messages)).toEqual(['Hello?'])
-    expect(result.current).toMatchObject({ busy: false, canRetry: true, failure: expect.stringMatching(/\w/) })
+    expect(result.current).toMatchObject({ busy: false, canRetry: true })
+    expect(result.current.failure).toMatch(/\w/)
     expect(result.current.failure).not.toContain('Failed to fetch')
 
     api.routes['POST /api/chat'] = route

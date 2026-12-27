@@ -141,7 +141,8 @@ describe('FETCH_PROXY_URL', () => {
       })
       const out = await new Response(child.stdout).text()
       expect(out).toContain('proxied proxied')
-      expect(seen).toEqual([`${SITE}/x`])
+      // Bun 1.3 writes the default :80 into the proxy request URL; compare normalized URLs.
+      expect(seen.map(u => new URL(u).href)).toEqual([`${SITE}/x`])
     } finally {
       proxy.stop(true)
     }
