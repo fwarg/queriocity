@@ -1,8 +1,9 @@
-import { useState, useEffect, Fragment } from 'react'
-import { useConfirm } from './confirm.tsx'
+import { useState, useEffect, useRef, Fragment } from 'react'
+import { useConfirm } from '../hooks/useConfirm.ts'
 import { listUsers, setUserRole, deleteUser, createInvite, listInvites, revokeInvite, resetUserPassword, testModels, fetchAdminSettings, updateAdminSettings, triggerDream, reindexChats, type ModelTestResult, type Invite } from '../lib/api.ts'
 import { Modal } from './Modal.tsx'
 import { AdminSearchPanel } from './AdminSearchPanel.tsx'
+import { AdminContextLimits, parseContextLimits, toDrafts, type ContextLimitDrafts } from './AdminContextLimits.tsx'
 import { AdminModelsPanel } from './AdminModelsPanel.tsx'
 import { UserCloudAccess, useCloudAccessData, pickingEnabled } from './AdminCloudAccess.tsx'
 import { AdminSimilarityPanel } from './AdminSimilarityPanel.tsx'
@@ -39,7 +40,8 @@ export function AdminPanel({ currentUserId, onClose, onBudgetChange }: Props) {
   const [rerankConfigured, setRerankConfigured] = useState(false)
   // Derived server-side from the model context env vars; two settings below are clamped by them.
   const [limits, setLimits] = useState<{ smallModelInputChars: number; embedInputChars: number; scrapeMaxChars: number; minUrlContextChars: number } | null>(null)
-  const [attachmentCharsDraft, setAttachmentCharsDraft] = useState('20000')
+  const [contextLimitDrafts, setContextLimitDrafts] = useState<ContextLimitDrafts | null>(null)
+  const [contextModels, setContextModels] = useState<Array<{ label: string; inputChars: number }>>([])
   const [spaceRagBudgetDraft, setSpaceRagBudgetDraft] = useState('500')
   const [notesRagBudgetDraft, setNotesRagBudgetDraft] = useState('1500')
   const [collectionFullTextDraft, setCollectionFullTextDraft] = useState('30000')
@@ -50,9 +52,7 @@ export function AdminPanel({ currentUserId, onClose, onBudgetChange }: Props) {
   const [userMemoryBudgetDraft, setUserMemoryBudgetDraft] = useState('300')
   const [queryReformulationDraft, setQueryReformulationDraft] = useState(true)
   const [chatTitleModelDraft, setChatTitleModelDraft] = useState(true)
-  const [rssFeedCharsBudgetDraft, setRssFeedCharsBudgetDraft] = useState('50000')
   const [fetchMaxPagesDraft, setFetchMaxPagesDraft] = useState('8')
-  const [fetchMaxUrlContextCharsDraft, setFetchMaxUrlContextCharsDraft] = useState('40000')
   const [fetchSummarizeOverflowDraft, setFetchSummarizeOverflowDraft] = useState(false)
   const [compressHistoryOverflowDraft, setCompressHistoryOverflowDraft] = useState(false)
   const [resourceSummaryDraft, setResourceSummaryDraft] = useState(true)
@@ -97,7 +97,8 @@ export function AdminPanel({ currentUserId, onClose, onBudgetChange }: Props) {
       setTagPlaceSimilarityDraft(String(s.tagPlaceSimilarity))
       setRerankConfigured(s.rerankEnabled)
       setLimits(s.limits)
-      setAttachmentCharsDraft(String(s.attachmentChars))
+      setContextLimitDrafts(toDrafts(s.contextLimits))
+      setContextModels(s.contextModels)
       setSpaceRagBudgetDraft(String(s.spaceRagBudget))
       setNotesRagBudgetDraft(String(s.notesRagBudget))
       setCollectionFullTextDraft(String(s.collectionFullTextTokens))
@@ -108,14 +109,20 @@ export function AdminPanel({ currentUserId, onClose, onBudgetChange }: Props) {
       setUserMemoryBudgetDraft(String(s.userMemoryTokenBudget))
       setQueryReformulationDraft(s.queryReformulation)
       setChatTitleModelDraft(s.chatTitleModel)
-      setRssFeedCharsBudgetDraft(String(s.rssFeedCharsBudget))
       setFetchMaxPagesDraft(String(s.fetchMaxPages))
-      setFetchMaxUrlContextCharsDraft(String(s.fetchMaxUrlContextChars))
       setFetchSummarizeOverflowDraft(s.fetchSummarizeOverflow)
       setCompressHistoryOverflowDraft(s.compressHistoryOverflow)
       setResourceSummaryDraft(s.resourceSummary)
     }).catch(() => setError('Failed to load settings.'))
   }, [])
+
+  // The Models tab may have changed what the limits are worked out from; what is typed here stays.
+  const leftSettings = useRef(false)
+  useEffect(() => {
+    if (tab !== 'settings') { leftSettings.current = true; return }
+    if (!leftSettings.current) return
+    fetchAdminSettings().then(s => { setContextModels(s.contextModels); setLimits(s.limits) }).catch(() => setError('Failed to load settings.'))
+  }, [tab])
 
   useEffect(() => {
     if (tab === 'users' && userList.length === 0) {
@@ -139,7 +146,6 @@ export function AdminPanel({ currentUserId, onClose, onBudgetChange }: Props) {
     const topicMinSimilarity = parseFloat(topicMinSimilarityDraft)
     const tagMatchSimilarity = parseFloat(tagMatchSimilarityDraft)
     const tagPlaceSimilarity = parseFloat(tagPlaceSimilarityDraft)
-    const attachmentChars = parseInt(attachmentCharsDraft)
     const spaceRagBudget = parseInt(spaceRagBudgetDraft)
     const notesRagBudget = parseInt(notesRagBudgetDraft)
     const collectionFullTextTokens = parseInt(collectionFullTextDraft)
@@ -148,11 +154,10 @@ export function AdminPanel({ currentUserId, onClose, onBudgetChange }: Props) {
     const collectionExploreMinRelevance = parseFloat(exploreMinRelevanceDraft)
     const researchMaxTokens = parseInt(researchMaxTokensDraft)
     const userMemoryTokenBudget = parseInt(userMemoryBudgetDraft)
-    const rssFeedCharsBudget = parseInt(rssFeedCharsBudgetDraft)
     const fetchMaxPages = parseInt(fetchMaxPagesDraft)
-    const fetchMaxUrlContextChars = parseInt(fetchMaxUrlContextCharsDraft)
-    const scrapeMax = limits?.scrapeMaxChars ?? Infinity
-    const minUrlChars = limits?.minUrlContextChars ?? 8000
+    // Nothing to save until the current settings have loaded.
+    if (!contextLimitDrafts || !limits) return
+    const contextLimits = parseContextLimits(contextLimitDrafts, limits)
     if (isNaN(budget) || budget < 100 || budget > 10000) return
     if (isNaN(dreamHour) || dreamHour < -1 || dreamHour > 23) return
     if (isNaN(dreamThreshold) || dreamThreshold < 100) return
@@ -166,7 +171,6 @@ export function AdminPanel({ currentUserId, onClose, onBudgetChange }: Props) {
     if (isNaN(topicMinSimilarity) || topicMinSimilarity < 0 || topicMinSimilarity > 1) return
     if (isNaN(tagMatchSimilarity) || tagMatchSimilarity < 0 || tagMatchSimilarity > 1) return
     if (isNaN(tagPlaceSimilarity) || tagPlaceSimilarity < 0 || tagPlaceSimilarity > 1) return
-    if (isNaN(attachmentChars) || attachmentChars < 1000) return
     if (isNaN(spaceRagBudget) || spaceRagBudget < 0) return
     if (isNaN(notesRagBudget) || notesRagBudget < 0) return
     if (isNaN(collectionFullTextTokens) || collectionFullTextTokens < 0) return
@@ -175,16 +179,14 @@ export function AdminPanel({ currentUserId, onClose, onBudgetChange }: Props) {
     if (isNaN(collectionExploreMinRelevance) || collectionExploreMinRelevance < 0 || collectionExploreMinRelevance > 1) return
     if (isNaN(researchMaxTokens) || researchMaxTokens < 1000 || researchMaxTokens > 200_000) return
     if (isNaN(userMemoryTokenBudget) || userMemoryTokenBudget < 0) return
-    if (isNaN(rssFeedCharsBudget) || rssFeedCharsBudget < 5000) return
     if (isNaN(fetchMaxPages) || fetchMaxPages < 0) return
-    if (isNaN(fetchMaxUrlContextChars) || fetchMaxUrlContextChars < minUrlChars) return
-    if (fetchMaxUrlContextChars > scrapeMax) { setError(`Per-URL context cap must be \u2264 the scrape ceiling (${scrapeMax} chars, set by FETCH_MAX_CHARS).`); return }
+    if (typeof contextLimits === 'string') { setError(contextLimits); return }
     if (dreamTarget > dreamThreshold) { setError('Dream target must be ≤ dream threshold.'); return }
     if (dreamThreshold > budget) { setError('Dream threshold must be ≤ memory token budget.'); return }
     setError('')
     setSavingBudget(true)
     try {
-      await updateAdminSettings({ memoryTokenBudget: budget, userMemoryTokenBudget, dreamHour, dreamThreshold, dreamTarget, dreamDeep: dreamDeepDraft, memoryExtractChars: extractChars, rerankTopN, ragTopK, ragMinRelevance, ragMinSimilarity, relatedMinSimilarity, relatedMinRelevance, topicMinSimilarity, tagMatchSimilarity, tagPlaceSimilarity, attachmentChars, spaceRagBudget, notesRagBudget, collectionFullTextTokens, collectionFullTextTokensCloud, collectionExploreMaxSteps, collectionExploreMinRelevance, researchMaxTokens, queryReformulation: queryReformulationDraft, chatTitleModel: chatTitleModelDraft, rssFeedCharsBudget, fetchMaxPages, fetchMaxUrlContextChars, fetchSummarizeOverflow: fetchSummarizeOverflowDraft, compressHistoryOverflow: compressHistoryOverflowDraft, resourceSummary: resourceSummaryDraft })
+      await updateAdminSettings({ memoryTokenBudget: budget, userMemoryTokenBudget, dreamHour, dreamThreshold, dreamTarget, dreamDeep: dreamDeepDraft, memoryExtractChars: extractChars, rerankTopN, ragTopK, ragMinRelevance, ragMinSimilarity, relatedMinSimilarity, relatedMinRelevance, topicMinSimilarity, tagMatchSimilarity, tagPlaceSimilarity, attachmentChars: contextLimits.attachment.ceilingChars, attachmentContextShare: contextLimits.attachment.sharePercent, spaceRagBudget, notesRagBudget, collectionFullTextTokens, collectionFullTextTokensCloud, collectionExploreMaxSteps, collectionExploreMinRelevance, researchMaxTokens, queryReformulation: queryReformulationDraft, chatTitleModel: chatTitleModelDraft, rssFeedCharsBudget: contextLimits.rss.ceilingChars, rssContextShare: contextLimits.rss.sharePercent, fetchMaxPages, fetchMaxUrlContextChars: contextLimits.url.ceilingChars, urlContextShare: contextLimits.url.sharePercent, fetchSummarizeOverflow: fetchSummarizeOverflowDraft, compressHistoryOverflow: compressHistoryOverflowDraft, resourceSummary: resourceSummaryDraft })
 
       onBudgetChange?.(budget)
       setBudgetSaved(true)
@@ -393,7 +395,7 @@ export function AdminPanel({ currentUserId, onClose, onBudgetChange }: Props) {
                 <p className="text-xs text-gray-500">
                   Max characters fed to the small model when extracting memories from a chat. The most recent content is kept.
                   {limits && parseInt(extractCharsDraft) > limits.smallModelInputChars && (
-                    <> <span className="text-amber-400">Capped at {limits.smallModelInputChars} by the small model's context (SMALL_MODEL_CONTEXT_TOKENS) — values above that have no effect.</span></>
+                    <> <span className="text-amber-400">Capped at {limits.smallModelInputChars} by the small model's context — values above that have no effect.</span></>
                   )}
                 </p>
                 <input type="number" min={500} max={100000} step={500} value={extractCharsDraft}
@@ -411,16 +413,6 @@ export function AdminPanel({ currentUserId, onClose, onBudgetChange }: Props) {
                 <input type="number" min={0} max={10000} step={100} value={notesRagBudgetDraft}
                   onChange={e => setNotesRagBudgetDraft(e.target.value)}
                   className="w-32 px-3 py-1.5 rounded bg-gray-800 border border-gray-700 text-sm text-gray-100 focus:outline-none focus:border-blue-500" />
-                <p className="text-xs text-gray-400 font-medium mt-2">Whole collection: full text up to (tokens) — local / cloud models</p>
-                <p className="text-xs text-gray-500">A <em>Whole collection</em> answer sends a collection this small in full. A larger one is read document by document for the question asked, then answered from what each says: many short calls, which a local GPU reads far faster than one long prompt. Seeing every document side by side finds more links between them, so cloud models, which read long prompts quickly, default to whatever fits their context. The model&apos;s own context always caps both. 0 always reads document by document.</p>
-                <div className="flex gap-2">
-                  <input type="number" min={0} max={1000000} step={5000} value={collectionFullTextDraft} aria-label="Local models"
-                    onChange={e => setCollectionFullTextDraft(e.target.value)}
-                    className="w-32 px-3 py-1.5 rounded bg-gray-800 border border-gray-700 text-sm text-gray-100 focus:outline-none focus:border-blue-500" />
-                  <input type="number" min={0} max={1000000} step={5000} value={collectionFullTextCloudDraft} aria-label="Cloud models"
-                    onChange={e => setCollectionFullTextCloudDraft(e.target.value)}
-                    className="w-32 px-3 py-1.5 rounded bg-gray-800 border border-gray-700 text-sm text-gray-100 focus:outline-none focus:border-blue-500" />
-                </div>
                 <p className="text-xs text-gray-400 font-medium mt-2">Explore: step limit</p>
                 <p className="text-xs text-gray-500">Most tool steps an <em>Explore</em> answer may take (list, outline, search, read, note) before it answers from what it noted. Each step is a model call over a small prompt.</p>
                 <input type="number" min={3} max={100} step={1} value={exploreMaxStepsDraft}
@@ -534,13 +526,6 @@ export function AdminPanel({ currentUserId, onClose, onBudgetChange }: Props) {
                 </label>
               </div>
               <div className="flex flex-col gap-1.5 border-t border-gray-800/60 pt-3">
-                <p className="text-xs text-gray-400 font-medium">RSS feed character budget</p>
-                <p className="text-xs text-gray-500">Total characters of news content fetched for a monitor run. Items per feed and content length scale automatically to fit. Increase for large-context models; decrease for small ones (e.g. 8K context ≈ 20 000 chars).</p>
-                <input type="number" min={5000} max={500000} step={5000} value={rssFeedCharsBudgetDraft}
-                  onChange={e => setRssFeedCharsBudgetDraft(e.target.value)}
-                  className="w-32 px-3 py-1.5 rounded bg-gray-800 border border-gray-700 text-sm text-gray-100 focus:outline-none focus:border-blue-500" />
-              </div>
-              <div className="flex flex-col gap-1.5 border-t border-gray-800/60 pt-3">
                 <p className="text-xs text-gray-400 font-medium">Max pages per URL</p>
                 <p className="text-xs text-gray-500">How many paginated pages to fetch when a user provides a URL (e.g. ?page=2, ?page=3…). Set to 0 for unlimited. Reduce to prevent large sites from flooding the context window.</p>
                 <input type="number" min={0} max={50} step={1} value={fetchMaxPagesDraft}
@@ -548,17 +533,8 @@ export function AdminPanel({ currentUserId, onClose, onBudgetChange }: Props) {
                   className="w-24 px-3 py-1.5 rounded bg-gray-800 border border-gray-700 text-sm text-gray-100 focus:outline-none focus:border-blue-500" />
               </div>
               <div className="flex flex-col gap-1.5 border-t border-gray-800/60 pt-3">
-                <p className="text-xs text-gray-400 font-medium">Per-URL context cap</p>
-                <p className="text-xs text-gray-500">
-                  Most characters of a single fetched page that may reach the model, whether the URL was pasted or fetched by the model's own tool. Content above this is summarized or truncated per the setting below. A page is scraped up to {limits?.scrapeMaxChars ?? 100000} chars (FETCH_MAX_CHARS), so raising this beyond that has no effect.
-                </p>
-                <input type="number" min={limits?.minUrlContextChars ?? 8000} max={limits?.scrapeMaxChars ?? 100000} step={5000} value={fetchMaxUrlContextCharsDraft}
-                  onChange={e => setFetchMaxUrlContextCharsDraft(e.target.value)}
-                  className="w-32 px-3 py-1.5 rounded bg-gray-800 border border-gray-700 text-sm text-gray-100 focus:outline-none focus:border-blue-500" />
-              </div>
-              <div className="flex flex-col gap-1.5 border-t border-gray-800/60 pt-3">
                 <p className="text-xs text-gray-400 font-medium">Summarize oversized URL content</p>
-                <p className="text-xs text-gray-500">When fetched URL content exceeds the per-URL cap above, use the small model to summarize it instead of hard-truncating. Produces better results but adds latency. Requires a fast small model. Pages less than 3× the cap are truncated regardless — there is too little to compress for the round trips to pay off.</p>
+                <p className="text-xs text-gray-500">When a page is longer than its limit under Context use, use the small model to summarize it instead of hard-truncating. Produces better results but adds latency. Requires a fast small model. Pages less than 3× the cap are truncated regardless — there is too little to compress for the round trips to pay off.</p>
                 <label className="flex items-center gap-2 cursor-pointer w-fit">
                   <input type="checkbox" checked={fetchSummarizeOverflowDraft} onChange={e => setFetchSummarizeOverflowDraft(e.target.checked)}
                     className="accent-blue-500 w-3.5 h-3.5" />
@@ -569,7 +545,23 @@ export function AdminPanel({ currentUserId, onClose, onBudgetChange }: Props) {
 
             {/* Context */}
             <div className="flex flex-col gap-3 border-t border-gray-800 pt-5">
-              <p className="text-xs font-semibold text-gray-300 uppercase tracking-wider">Context</p>
+              <p className="text-xs font-semibold text-gray-300 uppercase tracking-wider">Context use</p>
+              {contextLimitDrafts && limits && <AdminContextLimits drafts={contextLimitDrafts} onChange={setContextLimitDrafts} models={contextModels} page={limits} />}
+              {contextLimitDrafts && limits && (Number(contextLimitDrafts.attachment.ceiling) || Infinity) > limits.embedInputChars && (
+                <p className="text-xs text-gray-500">Retrieval embeds only the first {limits.embedInputChars} characters of a message, so a long attachment is not fully searchable from other chats — upload it to the library instead.</p>
+              )}
+              <div className="flex flex-col gap-1.5 border-t border-gray-800/60 pt-3">
+                <p className="text-xs text-gray-400 font-medium">Whole collection: full text up to (tokens) — ceiling for local / cloud models</p>
+                <p className="text-xs text-gray-500">A <em>Whole collection</em> answer sends a collection this small in full. A larger one is read document by document for the question asked, then answered from what each says: many short calls, which a local GPU reads far faster than one long prompt. Seeing every document side by side finds more links between them, so cloud models, which read long prompts quickly, default to whatever fits their context. The model&apos;s own context always caps both. 0 always reads document by document.</p>
+                <div className="flex gap-2">
+                  <input type="number" min={0} max={1000000} step={5000} value={collectionFullTextDraft} aria-label="Local models"
+                    onChange={e => setCollectionFullTextDraft(e.target.value)}
+                    className="w-32 px-3 py-1.5 rounded bg-gray-800 border border-gray-700 text-sm text-gray-100 focus:outline-none focus:border-blue-500" />
+                  <input type="number" min={0} max={1000000} step={5000} value={collectionFullTextCloudDraft} aria-label="Cloud models"
+                    onChange={e => setCollectionFullTextCloudDraft(e.target.value)}
+                    className="w-32 px-3 py-1.5 rounded bg-gray-800 border border-gray-700 text-sm text-gray-100 focus:outline-none focus:border-blue-500" />
+                </div>
+              </div>
               <div className="flex flex-col gap-1.5">
                 <p className="text-xs text-gray-400 font-medium">Answer length cap (tokens)</p>
                 <p className="text-xs text-gray-500">Most tokens a research or collection answer may write, thinking included — a backstop against runaway output. A long answer, such as a report or notes on a whole collection, stops mid-sentence at this cap. A model with its own output limit configured uses that instead. Defaults to the <code>RESEARCH_MAX_TOKENS</code> env var.</p>
@@ -599,23 +591,6 @@ export function AdminPanel({ currentUserId, onClose, onBudgetChange }: Props) {
                     className="accent-blue-500 w-3.5 h-3.5" />
                   <span className="text-xs text-gray-400">Enabled</span>
                 </label>
-              </div>
-            </div>
-
-            {/* Attachments */}
-            <div className="flex flex-col gap-3 border-t border-gray-800 pt-5">
-              <p className="text-xs font-semibold text-gray-300 uppercase tracking-wider">Attachments</p>
-              <div className="flex flex-col gap-1.5">
-                <p className="text-xs text-gray-400 font-medium">Max context characters</p>
-                <p className="text-xs text-gray-500">
-                  Max characters extracted from an attached file and sent to the chat model as context.
-                  {limits && parseInt(attachmentCharsDraft) > limits.embedInputChars && (
-                    <> <span className="text-amber-400">The chat model sees all of it, but retrieval only embeds the first {limits.embedInputChars} characters of a message (EMBED_CONTEXT_TOKENS), so a large attachment is not fully searchable from other chats — upload it to the library instead.</span></>
-                  )}
-                </p>
-                <input type="number" min={1000} max={500000} step={1000} value={attachmentCharsDraft}
-                  onChange={e => setAttachmentCharsDraft(e.target.value)}
-                  className="w-32 px-3 py-1.5 rounded bg-gray-800 border border-gray-700 text-sm text-gray-100 focus:outline-none focus:border-blue-500" />
               </div>
             </div>
 

@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm'
 import { db, uploadedFiles, getAppSetting } from '../db.ts'
 import { generateText } from 'ai'
-import { getSmallModel, SMALL_MODEL_INPUT_CHARS } from '../llm.ts'
+import { getSmallModel, smallModelInputChars } from '../llm.ts'
 import { log } from '../log.ts'
 
 /** A one-line summary and a few topics per resource, so a library of two hundred documents can be
@@ -32,7 +32,7 @@ export async function summariseResource(text: string): Promise<ResourceDescripti
   const { text: reply } = await generateText({
     model: getSmallModel(),
     system: SYSTEM,
-    prompt: text.slice(0, SMALL_MODEL_INPUT_CHARS),
+    prompt: text.slice(0, smallModelInputChars()),
     maxOutputTokens: 300,
     abortSignal: AbortSignal.timeout(60_000),
   })

@@ -1,17 +1,19 @@
 import { Hono } from 'hono'
 import { db, sqlite, spaces, spaceMemories, spaceFiles, uploadedFiles, chatSessions, messages } from '../lib/db.ts'
-import { eq, and, ne, sql } from 'drizzle-orm'
+import { eq, and, sql } from 'drizzle-orm'
 import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
 import { COLLECTION_HOLDS_NO_CHATS } from '../lib/ownership.ts'
-import { getSpaceMemories, saveMemory, compactSpaceMemories, extractMemoriesPostHoc, retroExtractionInputs, embedMemory, deleteMemoryEmbeddings } from '../lib/memory/index.ts'
+import { getSpaceMemories, saveMemory, compactSpaceMemories, extractMemoryFacts, replaceExtractedMemories, retroExtractionInputs, embedMemory, deleteMemoryEmbeddings } from '../lib/memory/index.ts'
 import { getNumberSetting } from '../lib/db.ts'
 import { indexSession } from '../lib/chat-indexer.ts'
 import { generateText } from 'ai'
 import { getChatModel } from '../lib/llm.ts'
 import { collectResourceText } from '../lib/files/resource-context.ts'
 import { operationPrompt, TRANSFORM_MAX_CHARS } from '../lib/files/transforms.ts'
+import { rateLimitByUser, suggestLimiter } from '../lib/rate-limit.ts'
+import { sseResponse } from '../lib/sse.ts'
 import { log } from '../lib/log.ts'
 
 export const memoriesRouter = new Hono<AppEnv>()
@@ -47,29 +49,25 @@ memoriesRouter.get('/:spaceId/chat-index-status', async (c) => {
   return c.json({ indexed, total })
 })
 
-memoriesRouter.post('/:spaceId/rebuild-chat-index', async (c) => {
+memoriesRouter.post('/:spaceId/rebuild-chat-index', rateLimitByUser(suggestLimiter, 'rebuild-chat-index'), async (c) => {
   const userId = c.get('userId')
   const spaceId = c.req.param('spaceId')
   if (!await verifySpaceOwner(spaceId, userId)) return c.json({ error: 'Not found' }, 404)
   const chats = await db.select().from(chatSessions).where(eq(chatSessions.spaceId, spaceId))
   const total = chats.length
-  const encoder = new TextEncoder()
-  let ctrl!: ReadableStreamDefaultController<Uint8Array>
-  const body = new ReadableStream<Uint8Array>({ start(c) { ctrl = c } })
-  const send = (obj: object) => ctrl.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`))
-  ;(async () => {
-    ctrl.enqueue(encoder.encode(': ' + ' '.repeat(2048) + '\n\n'))
+  return sseResponse('rebuild-chat-index', async (send, signal) => {
     let errors = 0
     for (let i = 0; i < chats.length; i++) {
+      if (signal.aborted) return
       send({ processing: i + 1, total })
-      try { await indexSession(chats[i].id) }
-      catch (e) { log.error(`[chat-index] failed for ${chats[i].id.slice(0, 8)}:`, e); errors++ }
+      try { await indexSession(chats[i].id, signal) }
+      catch (e) {
+        if (signal.aborted) return
+        log.error(`[chat-index] failed for ${chats[i].id.slice(0, 8)}:`, e)
+        errors++
+      }
     }
     send({ done: true, total, errors })
-    ctrl.close()
-  })().catch(e => { log.error('[rebuild-chat-index]', e); ctrl.close() })
-  return new Response(body, {
-    headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' },
   })
 })
 
@@ -144,7 +142,7 @@ memoriesRouter.delete('/:spaceId/memories', async (c) => {
   return c.json({ ok: true })
 })
 
-memoriesRouter.post('/:spaceId/compact', async (c) => {
+memoriesRouter.post('/:spaceId/compact', rateLimitByUser(suggestLimiter, 'compact-memories'), async (c) => {
   const userId = c.get('userId')
   const spaceId = c.req.param('spaceId')
   if (!await verifySpaceOwner(spaceId, userId)) return c.json({ error: 'Not found' }, 404)
@@ -155,60 +153,48 @@ memoriesRouter.post('/:spaceId/compact', async (c) => {
   return c.json({ ok: true, before, after, compacted })
 })
 
-memoriesRouter.post('/:spaceId/recreate-memories', async (c) => {
+memoriesRouter.post('/:spaceId/recreate-memories', rateLimitByUser(suggestLimiter, 'recreate-memories'), async (c) => {
   const userId = c.get('userId')
   const spaceId = c.req.param('spaceId')
   if (!await verifySpaceOwner(spaceId, userId)) return c.json({ error: 'Not found' }, 404)
-
-  // Delete all auto-extracted memories, keep manual and always-keep ones
-  const discarded = (await getSpaceMemories(spaceId))
-    .filter(m => m.source !== 'manual' && !m.alwaysKeep)
-    .map(m => m.id)
-  await db.delete(spaceMemories).where(and(
-    eq(spaceMemories.spaceId, spaceId),
-    ne(spaceMemories.source, 'manual'),
-    eq(spaceMemories.alwaysKeep, false),
-  ))
-  deleteMemoryEmbeddings(discarded)
-
   const chats = await db.select().from(chatSessions).where(eq(chatSessions.spaceId, spaceId))
   const total = chats.length
 
-  const encoder = new TextEncoder()
-  let ctrl!: ReadableStreamDefaultController<Uint8Array>
-  const body = new ReadableStream<Uint8Array>({ start(c) { ctrl = c } })
-
-  const send = (obj: object) => ctrl.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`))
-
-  ;(async () => {
-    // 2KB padding comment to flush browser's initial SSE buffer
-    ctrl.enqueue(encoder.encode(': ' + ' '.repeat(2048) + '\n\n'))
-
+  return sseResponse('recreate-memories', async (send, signal) => {
+    if (signal.aborted) return
     let errors = 0
+    const batches: Array<{ sessionId: string; facts: Awaited<ReturnType<typeof extractMemoryFacts>> }> = []
     for (let i = 0; i < chats.length; i++) {
+      if (signal.aborted) return
       send({ processing: i + 1, total })
       const session = chats[i]
-      const msgs = await db.select().from(messages).where(eq(messages.sessionId, session.id))
-      const { userContent, assistantContent, sources } = retroExtractionInputs(msgs)
-      if (userContent.trim()) {
-        try {
-          await extractMemoriesPostHoc(spaceId, session.id, userContent, assistantContent, sources)
-        } catch (e) {
-          log.error(`  [recreate] extraction failed for session ${session.id.slice(0, 8)}:`, e)
-          errors++
-        }
+      try {
+        const msgs = await db.select().from(messages).where(eq(messages.sessionId, session.id))
+        const { userContent, assistantContent, sources } = retroExtractionInputs(msgs)
+        const facts = userContent.trim()
+          ? await extractMemoryFacts(userContent, assistantContent, sources, signal)
+          : []
+        if (signal.aborted) return
+        batches.push({ sessionId: session.id, facts })
+      } catch (e) {
+        if (signal.aborted) return
+        log.error(`  [recreate] extraction failed for session ${session.id.slice(0, 8)}:`, e)
+        errors++
+      }
+    }
+    if (signal.aborted) return
+    // Keep the old memories unless every extraction succeeded; replacement itself is rolled back
+    // on failure or abort, so a transient error never leaves the space with fewer memories.
+    if (errors === 0) {
+      try {
+        await replaceExtractedMemories(spaceId, batches, { signal })
+      } catch (e) {
+        if (signal.aborted) return
+        log.error('  [recreate] replacement failed:', e)
+        errors++
       }
     }
     send({ done: true, total, errors })
-    ctrl.close()
-  })().catch(e => { log.error('[recreate] stream error:', e); ctrl.close() })
-
-  return new Response(body, {
-    headers: {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'X-Accel-Buffering': 'no',
-    },
   })
 })
 
@@ -230,7 +216,7 @@ memoriesRouter.get('/:spaceId/files', async (c) => {
   return c.json(rows)
 })
 
-memoriesRouter.post('/:spaceId/transform', zValidator('json', z.object({
+memoriesRouter.post('/:spaceId/transform', rateLimitByUser(suggestLimiter, 'transform-memory'), zValidator('json', z.object({
   operation: z.enum(['summarize']),
   fileIds: z.array(z.string()).optional(),
 })), async (c) => {

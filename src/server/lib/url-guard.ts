@@ -117,3 +117,15 @@ export async function assertFetchableUrl(raw: string): Promise<void> {
   const blocked = await hostVerdict(u.hostname.replace(/^\[|\]$/g, '').toLowerCase())
   if (blocked) throw new BlockedUrlError(blocked)
 }
+
+/** True for a URL on this machine or LAN; false for anything else, unparseable included.
+ *  A bare hostname that is not obviously internal counts as remote, erring toward caution; an IP
+ *  is judged precisely. */
+export function isLocalEndpoint(raw: string): boolean {
+  let host: string
+  try { host = new URL(raw).hostname.replace(/^\[|\]$/g, '').toLowerCase() } catch { return false }
+  if (host === 'localhost' || LOCAL_HOST_SUFFIXES.some(s => host.endsWith(s))) return true
+  return isIP(host) ? isBlockedAddress(host) : false
+}
+
+const LOCAL_HOST_SUFFIXES = ['.localhost', '.internal', '.local', '.lan', 'host.docker.internal']

@@ -1,11 +1,15 @@
-import { db, monitors, monitorSubscriptions, monitorRuns, chatSessions, messages, getNumberSetting } from './db.ts'
-import { eq, and, lte, desc, count } from 'drizzle-orm'
+import { db, monitors, monitorSubscriptions, monitorRuns, chatSessions, messages, users, parseSettings } from './db.ts'
+import { eq, and, lte, desc } from 'drizzle-orm'
 import { randomUUID } from 'crypto'
 import { executeChatAndSave } from './chat-executor.ts'
-import { fetchSelectedFeeds } from './rss.ts'
+import { contextLimitChars } from './context-limits.ts'
+import { resolveMonitorModels } from './cloud-models.ts'
+import { fetchSelectedFeeds, maxArticleAgeDays } from './rss.ts'
 import { isSpaceLocked } from './space-lock.ts'
 import type { SearchResult } from './search/index.ts'
 import { log } from './log.ts'
+import { deindexSession } from './chat-indexer.ts'
+import { deleteSessionImages } from './image-store.ts'
 
 /** Convert a preferred hour in a given IANA timezone on the same calendar day as `near` to UTC. */
 function localHourToUTC(hour: number, tz: string, near: Date): Date {
@@ -77,7 +81,7 @@ export async function runDueMonitors(): Promise<void> {
         let ran = false
         for (const userId of userIds) {
           try {
-            if (await runMonitorForUser(monitor, userId)) ran = true
+            if (await trackedRun(monitor, userId)) ran = true
           } catch (e) {
             log.error(`[monitor] run failed for monitor=${monitor.id} user=${userId}:`, e)
           }
@@ -97,12 +101,39 @@ export async function runDueMonitors(): Promise<void> {
   }
 }
 
-/** False when the monitor's space is locked and nothing ran. */
+/** Starts a run without waiting for it; its outcome is read from `monitorRunState`. False when the
+ *  monitor's space is locked and nothing was started. */
 export async function runMonitorNow(
   monitor: typeof monitors.$inferSelect,
   userId: string,
 ): Promise<boolean> {
-  return runMonitorForUser(monitor, userId)
+  if (await isSpaceLocked(monitor.spaceId)) return false
+  trackedRun(monitor, userId).catch(e => log.error(`[monitor] run failed for monitor=${monitor.id} user=${userId}:`, e))
+  return true
+}
+
+// In memory: the server is a single process (README "Hard requirements"), and a restart ends its runs.
+const activeRuns = new Map<string, Promise<boolean>>()
+const failedRuns = new Set<string>()
+const runKey = (monitorId: string, userId: string) => `${monitorId}:${userId}`
+
+/** Whether a run is under way for this user, and whether the latest one since startup failed. */
+export function monitorRunState(monitorId: string, userId: string): { running: boolean; runFailed: boolean } {
+  const key = runKey(monitorId, userId)
+  return { running: activeRuns.has(key), runFailed: failedRuns.has(key) }
+}
+
+/** Runs the monitor, or joins the run already under way for this user. */
+function trackedRun(monitor: typeof monitors.$inferSelect, userId: string): Promise<boolean> {
+  const key = runKey(monitor.id, userId)
+  const active = activeRuns.get(key)
+  if (active) return active
+  failedRuns.delete(key)
+  const run = runMonitorForUser(monitor, userId)
+    .catch(e => { failedRuns.add(key); throw e })
+    .finally(() => activeRuns.delete(key))
+  activeRuns.set(key, run)
+  return run
 }
 
 /** False when skipped because the monitor's space is locked. */
@@ -122,13 +153,17 @@ async function runMonitorForUser(
   log.info(`  [monitor] running "${monitor.name}" for user=${userId}`)
   const sessionId = randomUUID()
 
+  const userRow = await db.select({ settings: users.settings }).from(users).where(eq(users.id, userId)).get()
+  const resolved = await resolveMonitorModels(monitor, userId, parseSettings(userRow?.settings ?? '{}').cloudAcknowledged === true)
+  if (resolved.fallback) log.warn(`  [monitor] "${monitor.name}" runs on the default model instead of ${monitor.modelId}: ${resolved.fallback.reason}`)
+
   let feedItems: SearchResult[] | undefined
   if (monitor.feedSources) {
     const selectedNames = JSON.parse(monitor.feedSources) as string[]
     if (selectedNames.length > 0) {
-      log.info(`  [monitor] fetching ${selectedNames.length} RSS feeds`)
-      const charsBudget = await getNumberSetting('rss_feed_chars_budget', 50000)
-      feedItems = await fetchSelectedFeeds(selectedNames, charsBudget)
+      const charsBudget = await contextLimitChars('rss', resolved.models.chat.contextTokens)
+      log.info(`  [monitor] fetching ${selectedNames.length} RSS feeds, up to ${charsBudget} chars for ${resolved.models.chat.model}`)
+      feedItems = await fetchSelectedFeeds(selectedNames, charsBudget, maxArticleAgeDays(monitor.intervalMinutes))
       log.info(`  [monitor] got ${feedItems.length} feed items total`)
     }
   }
@@ -142,6 +177,7 @@ async function runMonitorForUser(
     focusMode: monitor.focusMode === 'thorough' ? 'thorough' : 'balanced',
     spaceId: monitor.spaceId ?? undefined,
     feedItems,
+    resolved,
   })
 
   const now = new Date()
@@ -168,13 +204,15 @@ async function pruneRuns(monitorId: string, userId: string, keepCount: number): 
 
   const toDelete = runs.slice(keepCount)
   for (const run of toDelete) {
-    const msgCount = await db.select({ n: count() }).from(messages).where(eq(messages.sessionId, run.sessionId)).get()
-    if ((msgCount?.n ?? 0) > 2) {
+    const msgs = await db.select({ content: messages.content }).from(messages).where(eq(messages.sessionId, run.sessionId))
+    if (msgs.length > 2) {
       // User added follow-ups — keep the session (it becomes a regular chat) but drop the run record
       await db.delete(monitorRuns).where(eq(monitorRuns.id, run.id))
     } else {
+      deindexSession(run.sessionId)
       await db.delete(monitorRuns).where(eq(monitorRuns.id, run.id))
       await db.delete(chatSessions).where(eq(chatSessions.id, run.sessionId))
+      await deleteSessionImages(msgs.map(m => m.content)).catch(e => log.error('[image] cleanup failed:', e))
     }
   }
 }

@@ -61,7 +61,7 @@ describe('monitor executor', () => {
     expect(sources[0]).toEqual({ title: 'Result 1', url: 'https://site1.example.com/page', content: 'Snippet about result 1.' })
     // Monitors answer on the default chat model, which is recorded with the answer.
     const stored = await db.select({ model: messages.model }).from(messages).where(eq(messages.sessionId, 'exec-balanced')).all()
-    expect(stored.map(r => r.model).filter(Boolean)).toEqual([JSON.stringify({ id: 'fake', label: 'fake', kind: 'default' })])
+    expect(stored.flatMap(r => r.model ? [JSON.parse(r.model)] : [])).toEqual([{ id: 'fake', label: 'fake', kind: 'default', tokens: expect.objectContaining({ calls: 1 }) }])
   })
 
   test('balanced falls back to synthesis when the researcher answers with nothing', async () => {
@@ -78,6 +78,17 @@ describe('monitor executor', () => {
     expect(content).toBe('From the feed [1].')
     expect(searxng.queries.length).toBe(before)
     expect(sources[0]).toEqual({ title: 'Feed item', url: 'https://feed.example.com/a', content: 'News.' })
+  })
+
+  test('more feed items than the model can hold are cut, and the prompt still reaches it', async () => {
+    const model = useModel([{ text: ['From the feed [1].'] }])
+    const feed = Array.from({ length: 300 }, (_, i) => ({ title: `Item ${i}`, url: `https://feed.example.com/${i}`, content: 'News. '.repeat(130) }))
+    const { content } = await run('exec-feed-large', 'balanced', 'Summarise the news', feed)
+    expect(content).toBe('From the feed [1].')
+    const request = JSON.stringify(model.requests[0])
+    expect(request).toContain('Summarise the news')
+    expect(request).toContain('https://feed.example.com/0')
+    expect(request).not.toContain('https://feed.example.com/299')
   })
 
   test('thorough researches, then stores the writer\'s answer over deduped sources', async () => {

@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { useConfirm } from './confirm.tsx'
+import { useConfirm } from '../hooks/useConfirm.ts'
 import { ArrowLeft, Pencil, Trash2, Plus } from 'lucide-react'
 import { MODE_COLORS, TEMPLATES, type Template, type FocusMode, type TemplateField } from '../lib/templates.ts'
 import { fetchCustomTemplates, deleteCustomTemplate, activeRecipe, type CustomTemplate } from '../lib/api.ts'

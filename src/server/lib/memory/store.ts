@@ -1,7 +1,7 @@
 /** Space-memory rows and their embeddings. */
 
 import { db, spaceMemories, sqlite } from '../db.ts'
-import { eq, desc } from 'drizzle-orm'
+import { and, eq, desc, ne } from 'drizzle-orm'
 import { embedText, embedTexts } from '../embeddings.ts'
 import { type MemorySource } from './sources.ts'
 import { log } from '../log.ts'
@@ -45,6 +45,18 @@ export function deleteMemoryEmbeddings(memoryIds: string[]): void {
   if (!memoryIds.length) return
   const stmt = sqlite.prepare('DELETE FROM memory_embeddings WHERE memory_id = ?')
   sqlite.transaction(() => { for (const id of memoryIds) stmt.run(id) })()
+}
+
+/** Delete a session's automatic memories and their vectors. Manual and always-keep rows stay. */
+export async function deleteSessionAutoMemories(sessionId: string): Promise<void> {
+  const deleted = await db.delete(spaceMemories)
+    .where(and(
+      eq(spaceMemories.sessionId, sessionId),
+      ne(spaceMemories.source, 'manual'),
+      eq(spaceMemories.alwaysKeep, false),
+    ))
+    .returning({ id: spaceMemories.id })
+  deleteMemoryEmbeddings(deleted.map(r => r.id))
 }
 
 /** Embed any memories that have no vector yet, in one batch. Self-healing: covers databases that

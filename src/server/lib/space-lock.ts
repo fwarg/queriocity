@@ -1,7 +1,6 @@
-import { isIP } from 'node:net'
 import { count, eq } from 'drizzle-orm'
 import { db, spaces, chatSessions, spaceMemories, spaceFiles, monitors } from './db.ts'
-import { isBlockedAddress } from './url-guard.ts'
+import { isLocalEndpoint } from './url-guard.ts'
 import { describeModels } from './llm.ts'
 import { rerankBaseUrl } from './reranker.ts'
 
@@ -118,15 +117,3 @@ export function remoteModelEndpoints(): string[] {
   }
   return remote
 }
-
-/** True for a URL on this machine or LAN; false for anything else, unparseable included.
- *  A bare hostname that is not obviously internal counts as remote, erring toward caution; an IP
- *  is judged precisely. */
-export function isLocalEndpoint(raw: string): boolean {
-  let host: string
-  try { host = new URL(raw).hostname.replace(/^\[|\]$/g, '').toLowerCase() } catch { return false }
-  if (host === 'localhost' || LOCAL_HOST_SUFFIXES.some(s => host.endsWith(s))) return true
-  return isIP(host) ? isBlockedAddress(host) : false
-}
-
-const LOCAL_HOST_SUFFIXES = ['.localhost', '.internal', '.local', '.lan', 'host.docker.internal']

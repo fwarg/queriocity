@@ -25,6 +25,8 @@ interface Props {
   spaceIsLocked: (id: string | null | undefined) => boolean
   isAdmin: boolean
   timezone: string
+  /** Asks for consent to cloud models when it has not been given yet. */
+  cloudConsent: () => Promise<boolean>
   spacePickerOpen: string | null
   onSpacePickerChange: Dispatch<SetStateAction<string | null>>
   onOpenChat: (id: string, title: string) => void
@@ -38,7 +40,7 @@ interface Props {
  *  a recurring chat, and its runs are chats. */
 export function ChatsView({
   tab, onTabChange, history, chatCount, monitorCount, onMonitorCountChange, spaces, chatSpaces, spaceName,
-  spaceIsLocked, isAdmin, timezone, spacePickerOpen, onSpacePickerChange, onOpenChat, onOpenMonitorRun, onAssignChat, onDeleteChat,
+  spaceIsLocked, isAdmin, timezone, cloudConsent, spacePickerOpen, onSpacePickerChange, onOpenChat, onOpenMonitorRun, onAssignChat, onDeleteChat,
 }: Props) {
   const t = useT()
   return (
@@ -56,6 +58,7 @@ export function ChatsView({
         spaces={spaces}
         isAdmin={isAdmin}
         timezone={timezone}
+        cloudConsent={cloudConsent}
         onCountChange={onMonitorCountChange}
         onOpenSession={onOpenMonitorRun}
       />

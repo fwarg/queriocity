@@ -103,7 +103,7 @@ function batchByTotalChars(values: string[], maxChars: number): string[][] {
   return batches
 }
 
-export async function embedTexts(texts: string[], role: EmbedRole): Promise<number[][]> {
+export async function embedTexts(texts: string[], role: EmbedRole, signal?: AbortSignal): Promise<number[][]> {
   // Per string: the quality bound. Per request: the capacity bound. Two different numbers, which is
   // the whole point of the split — raising the server's context buys bigger batches without
   // quietly making each vector blurrier.
@@ -113,7 +113,8 @@ export async function embedTexts(texts: string[], role: EmbedRole): Promise<numb
     // Serial rather than parallel: these servers are usually a single local process, and firing
     // every batch at once is how a working configuration turns into timeouts under load.
     for (const values of batches) {
-      const { embeddings } = await embedMany({ model: getEmbeddingModel(), values })
+      if (signal?.aborted) throw signal.reason
+      const { embeddings } = await embedMany({ model: getEmbeddingModel(), values, abortSignal: signal })
       out.push(...embeddings)
     }
     return out

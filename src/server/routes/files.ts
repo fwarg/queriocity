@@ -3,7 +3,8 @@ import { bodyLimit } from 'hono/body-limit'
 import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import { generateText } from 'ai'
-import { db, sqlite, uploadedFiles, spaceFiles, spaces, customTemplates, chatSessions, getNumberSetting } from '../lib/db.ts'
+import { db, sqlite, uploadedFiles, spaceFiles, spaces, customTemplates, chatSessions } from '../lib/db.ts'
+import { attachmentCeilingChars } from '../lib/context-limits.ts'
 import { relatedMinSimilarity, relatedMinRelevance, topicMinSimilarity } from '../lib/rag-settings.ts'
 import { MAX_TOPIC_RESOURCES, nameTopic, noteMap, topicMap } from '../lib/files/topics.ts'
 import { and, eq, sql } from 'drizzle-orm'
@@ -28,7 +29,7 @@ import { NOTE_STATUSES } from '../../shared/note-trust.ts'
 import { getChatModel } from '../lib/llm.ts'
 import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
 import { fetchUrl, urlLabel } from '../lib/fetch-url.ts'
-import { rateLimitByUser, ingestLimiter } from '../lib/rate-limit.ts'
+import { rateLimitByUser, ingestLimiter, suggestLimiter } from '../lib/rate-limit.ts'
 import { deleteFileChunks } from '../lib/vector-cleanup.ts'
 import { log } from '../lib/log.ts'
 import { epochSeconds } from '../lib/epoch.ts'
@@ -115,7 +116,7 @@ filesRouter.post('/ingest-url', rateLimitByUser(ingestLimiter, 'ingest-url'), as
 filesRouter.post('/extract', ...uploadGuard('extract'), async (c) => {
   const file = await readUpload(c)
   if (file instanceof Response) return file
-  const maxChars = await getNumberSetting('attachment_chars', 20000)
+  const maxChars = await attachmentCeilingChars()
   const buffer = await file.arrayBuffer()
   log.info(`\n━━━ [extract] "${file.name}"  type=${file.type}  size=${(file.size / 1024).toFixed(0)}KB`)
   const text = await extractFileText(buffer, file.type)
@@ -279,7 +280,7 @@ filesRouter.get('/topics/notes', zValidator('query', z.object({
 })
 
 /** Names one topic (cached by its members). */
-filesRouter.post('/topics/name', zValidator('json', z.object({ ids: z.array(z.string()).min(1).max(MAX_TOPIC_RESOURCES) })), async (c) => {
+filesRouter.post('/topics/name', rateLimitByUser(suggestLimiter, 'topic-name'), zValidator('json', z.object({ ids: z.array(z.string()).min(1).max(MAX_TOPIC_RESOURCES) })), async (c) => {
   try {
     return c.json(await nameTopic(c.get('userId'), c.req.valid('json').ids))
   } catch {
@@ -322,7 +323,7 @@ filesRouter.get('/graph', zValidator('query', z.object({
 filesRouter.get('/tags', (c) => c.json(listTags(c.get('userId'))))
 
 /** Proposed renames that tidy the tag tree; nothing changes until each is applied as a rename. */
-filesRouter.post('/tags/tidy', async (c) => {
+filesRouter.post('/tags/tidy', rateLimitByUser(suggestLimiter, 'tags-tidy'), async (c) => {
   try {
     return c.json({ changes: await proposeTagTidy(c.get('userId')) })
   } catch (e) {
@@ -366,7 +367,7 @@ filesRouter.get('/:id/related', async (c) => {
 })
 
 /** Proposes how to split a long answer or note into several short ones; nothing is saved. */
-filesRouter.post('/split', zValidator('json', z.object({
+filesRouter.post('/split', rateLimitByUser(suggestLimiter, 'note-split'), zValidator('json', z.object({
   title: z.string().max(500),
   body: z.string().min(1).max(200_000),
   /** How the user wants it split, after a proposal they did not like. */
@@ -381,7 +382,7 @@ filesRouter.post('/split', zValidator('json', z.object({
 })
 
 /** Links the small model proposes for a note, picked from its similar resources. */
-filesRouter.get('/:id/link-suggestions', async (c) => {
+filesRouter.get('/:id/link-suggestions', rateLimitByUser(suggestLimiter, 'link-suggestions'), async (c) => {
   const userId = c.get('userId')
   const [minSimilarity, minRelevance] = await Promise.all([relatedMinSimilarity(), relatedMinRelevance()])
   try {
@@ -425,7 +426,7 @@ filesRouter.get('/:id/graph', zValidator('query', z.object({ depth: z.coerce.num
 })
 
 /** Link note `:id` to `targetId` under a "See also" heading, given in the reader's language. */
-filesRouter.post('/:id/see-also', zValidator('json', z.object({
+filesRouter.post('/:id/see-also', rateLimitByUser(suggestLimiter, 'see-also'), zValidator('json', z.object({
   targetId: z.string().min(1),
   heading: z.string().trim().min(1).max(60),
 })), async (c) => {
@@ -567,13 +568,13 @@ filesRouter.get('/:id/text', async (c) => {
   if (!resource) return c.json({ error: 'Not found' }, 404)
   if (resource.kind !== 'note') return c.json({ error: 'Only notes can be attached from the library' }, 400)
 
-  const maxChars = await getNumberSetting('attachment_chars', 20000)
+  const maxChars = await attachmentCeilingChars()
   // `confidential` lets the client ask before attaching it locks the chat; the server locks the turn
   // either way, from the attached id.
   return c.json({ filename: resource.filename, content: (resource.body ?? '').slice(0, maxChars), confidential: readsConfidential({ fileIds: [resource.id] }).length > 0 })
 })
 
-filesRouter.post('/:id/transform', zValidator('json', z.object({
+filesRouter.post('/:id/transform', rateLimitByUser(suggestLimiter, 'file-transform'), zValidator('json', z.object({
   operation: z.enum(TRANSFORM_OPERATIONS).optional(),
   templateId: z.string().optional(),
 })), async (c) => {

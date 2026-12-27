@@ -1,11 +1,12 @@
 import { z } from 'zod'
-import { getAppSetting, setAppSetting } from './db.ts'
+import { getAppSettingSync, setAppSetting } from './db.ts'
 import type { ModelTarget } from './llm.ts'
-import { isLocalEndpoint } from './space-lock.ts'
-import { CATALOGUE_ID_RE, EMPTY_CATALOGUE, type CloudModel, type CloudProvider, type ExtraBody, type JsonValue, type LlmCatalogue } from '../../shared/llm-catalogue.ts'
+import { isLocalEndpoint } from './url-guard.ts'
+import { CATALOGUE_ID_RE, DEFAULT_MODEL_ROLES, EMPTY_CATALOGUE, defaultModelProblem, type CloudModel, type CloudProvider, type DefaultModelRole, type DefaultModels, type ExtraBody, type JsonValue, type LlmCatalogue } from '../../shared/llm-catalogue.ts'
 import { log } from './log.ts'
 
 export const CATALOGUE_SETTING = 'llm_catalogue'
+export const DEFAULT_MODELS_SETTING = 'default_models'
 
 const id = z.string().regex(CATALOGUE_ID_RE, 'only lowercase letters, digits and dashes')
 const price = z.number().min(0).max(10_000)
@@ -84,9 +85,20 @@ export const catalogueSchema = z.object({
   }
 })
 
-/** The saved catalogue; empty when nothing is saved or the stored JSON no longer validates. */
-export async function loadCatalogue(): Promise<LlmCatalogue> {
-  const raw = await getAppSetting(CATALOGUE_SETTING, '')
+let parsedCatalogue: { raw: string; catalogue: LlmCatalogue } | undefined
+
+/** The saved catalogue, without awaiting. Parsed again only when the stored text changes: the default
+ *  models are looked up here on every model call. */
+export function loadCatalogueSync(): LlmCatalogue {
+  const raw = getAppSettingSync(CATALOGUE_SETTING, '')
+  if (parsedCatalogue?.raw !== raw) parsedCatalogue = { raw, catalogue: parseCatalogue(raw) }
+  return parsedCatalogue.catalogue
+}
+
+export const loadCatalogue = async (): Promise<LlmCatalogue> => loadCatalogueSync()
+
+/** Empty when nothing is saved or the stored JSON no longer validates. */
+function parseCatalogue(raw: string): LlmCatalogue {
   if (!raw) return EMPTY_CATALOGUE
   let json: unknown
   try { json = JSON.parse(raw) } catch { json = null }
@@ -97,6 +109,45 @@ export async function loadCatalogue(): Promise<LlmCatalogue> {
 }
 
 export const saveCatalogue = (catalogue: LlmCatalogue) => setAppSetting(CATALOGUE_SETTING, JSON.stringify(catalogue))
+
+export const defaultModelsSchema = z.object({ chat: id.optional(), thinking: id.optional(), small: id.optional() })
+
+/** The admin's default models as saved; whether each can still be used is checked on use. */
+export function loadDefaultModels(): DefaultModels {
+  const raw = getAppSettingSync(DEFAULT_MODELS_SETTING, '')
+  if (!raw) return {}
+  try { return defaultModelsSchema.parse(JSON.parse(raw)) } catch { return {} }
+}
+
+export const saveDefaultModels = (defaults: DefaultModels) => setAppSetting(DEFAULT_MODELS_SETTING, JSON.stringify(defaults))
+
+/** The first default the catalogue cannot serve, worded for the admin; null when all are fine. */
+export function brokenDefault(catalogue: LlmCatalogue, defaults: DefaultModels): string | null {
+  for (const role of DEFAULT_MODEL_ROLES) {
+    const modelId = defaults[role]
+    const problem = modelId && defaultModelProblem(catalogue, role, modelId)
+    if (problem) return `"${modelId}" cannot be the default ${role} model: ${problem}`
+  }
+  return null
+}
+
+const warnedDefaults = new Set<string>()
+
+/** The admin's default model for a role; null to use env, also when the chosen one cannot be used. */
+export function adminDefaultTarget(role: DefaultModelRole): ModelTarget | null {
+  const modelId = loadDefaultModels()[role]
+  if (!modelId) return null
+  const catalogue = loadCatalogueSync()
+  const problem = defaultModelProblem(catalogue, role, modelId)
+  const found = problem ? null : cloudTarget(catalogue, modelId)
+  if (!found) {
+    const warning = `"${modelId}" cannot be the default ${role} model, using env: ${problem ?? 'its API key env var is not set'}`
+    if (!warnedDefaults.has(warning)) log.warn(`  [llm-catalogue] ${warning}`)
+    warnedDefaults.add(warning)
+    return null
+  }
+  return { ...found, role }
+}
 
 /** Whether each env var the catalogue names is set, so the admin sees a missing key before a user does. */
 export const keyStatus = (catalogue: LlmCatalogue): Record<string, boolean> =>

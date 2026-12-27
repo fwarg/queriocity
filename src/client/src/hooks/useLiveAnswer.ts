@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { LogStep } from '../components/ProgressLog.tsx'
+import type { LogStep } from '../lib/log-step.ts'
 
 /** What is on screen for the answer in progress: its text so far, progress, status and footer. */
 export function useLiveAnswer() {

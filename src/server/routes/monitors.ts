@@ -6,28 +6,45 @@ import { db, monitors, monitorSubscriptions, monitorRuns, users, parseSettings }
 import { eq, and, or, desc } from 'drizzle-orm'
 import { randomUUID } from 'crypto'
 import { authMiddleware, type AppEnv } from '../middleware/auth.ts'
-import { runMonitorNow, computeNextRunAt } from '../lib/monitor-runner.ts'
+import { runMonitorNow, monitorRunState, computeNextRunAt } from '../lib/monitor-runner.ts'
 import { COLLECTION_HOLDS_NO_CHATS, isCollection, ownsSpace } from '../lib/ownership.ts'
 import { isSpaceLocked } from '../lib/space-lock.ts'
 import { MONITOR_MODES } from '../lib/chat-executor.ts'
+import { monitorMayUse } from '../lib/cloud-models.ts'
+import { CATALOGUE_ID_RE } from '../../shared/llm-catalogue.ts'
 import { epochSeconds } from '../lib/epoch.ts'
+import { rateLimitByUser, chatLimiter } from '../lib/rate-limit.ts'
 
 export const monitorsRouter = new Hono<AppEnv>()
 
 monitorsRouter.use('*', authMiddleware)
 
-const monitorBody = z.object({
+/** Fields shared by create and update. Defaults live on the create schema only: Zod keeps a
+ *  field's default after `.partial()`, so a partial PATCH would reset omitted fields to them. */
+const monitorFields = {
   name: z.string().min(1).max(100),
   promptText: z.string().min(1).max(MONITOR_PROMPT_MAX),
-  focusMode: z.enum(MONITOR_MODES).default('balanced'),
+  focusMode: z.enum(MONITOR_MODES),
   intervalMinutes: z.number().int().min(60),
-  keepCount: z.number().int().min(1).max(20).default(3),
+  keepCount: z.number().int().min(1).max(20),
   preferredHour: z.number().int().min(0).max(23).nullable().optional(),
   timezone: z.string().nullable().optional(),
   spaceId: z.string().nullable().optional(),
-  enabled: z.boolean().default(true),
+  enabled: z.boolean(),
   feedSources: z.array(z.string()).nullable().optional(),
+  modelId: z.string().regex(CATALOGUE_ID_RE).nullable().optional(),
+}
+
+const monitorBody = z.object({
+  ...monitorFields,
+  focusMode: monitorFields.focusMode.default('balanced'),
+  keepCount: monitorFields.keepCount.default(3),
+  enabled: monitorFields.enabled.default(true),
 })
+
+const monitorPatchBody = z.object(monitorFields).partial()
+
+const MODEL_REFUSED = { error: 'That model cannot be used for this monitor.', code: 'monitor_model_refused' }
 
 /** Absent rather than null in the JSON, which is what the client's optional fields expect. */
 const toUnix = (d: Date | null | undefined): number | undefined => epochSeconds(d) ?? undefined
@@ -43,6 +60,7 @@ function serializeMonitor(m: typeof monitors.$inferSelect, subscribed?: boolean)
     preferredHour: m.preferredHour ?? null,
     timezone: m.timezone ?? null,
     feedSources: m.feedSources ? JSON.parse(m.feedSources) as string[] : null,
+    modelId: m.modelId,
     isGlobal: m.isGlobal,
     spaceId: m.spaceId,
     enabled: m.enabled,
@@ -68,6 +86,7 @@ monitorsRouter.post('/global', zValidator('json', monitorBody), async (c) => {
   if (c.get('userRole') !== 'admin') return c.json({ error: 'Forbidden' }, 403)
 
   const body = c.req.valid('json')
+  if (body.modelId && !await monitorMayUse(body.modelId, 'global')) return c.json(MODEL_REFUSED, 400)
   const now = new Date()
   const id = randomUUID()
   const nextRunAt = computeNextRunAt(body.intervalMinutes, body.preferredHour, body.timezone ?? null, now, true)
@@ -83,6 +102,7 @@ monitorsRouter.post('/global', zValidator('json', monitorBody), async (c) => {
     preferredHour: body.preferredHour ?? null,
     timezone: body.timezone ?? null,
     feedSources: body.feedSources?.length ? JSON.stringify(body.feedSources) : null,
+    modelId: body.modelId ?? null,
     isGlobal: true,
     spaceId: null,
     enabled: body.enabled,
@@ -97,7 +117,7 @@ monitorsRouter.post('/global', zValidator('json', monitorBody), async (c) => {
 })
 
 // Admin: update global monitor — must be before /:id
-monitorsRouter.patch('/global/:id', zValidator('json', monitorBody.partial()), async (c) => {
+monitorsRouter.patch('/global/:id', zValidator('json', monitorPatchBody), async (c) => {
   if (c.get('userRole') !== 'admin') return c.json({ error: 'Forbidden' }, 403)
 
   const id = c.req.param('id')
@@ -106,12 +126,14 @@ monitorsRouter.patch('/global/:id', zValidator('json', monitorBody.partial()), a
   const monitor = await db.select().from(monitors)
     .where(and(eq(monitors.id, id), eq(monitors.isGlobal, true))).get()
   if (!monitor) return c.json({ error: 'Not found' }, 404)
+  if (body.modelId && body.modelId !== monitor.modelId && !await monitorMayUse(body.modelId, 'global')) return c.json(MODEL_REFUSED, 400)
 
   const now = new Date()
   const newInterval = body.intervalMinutes ?? monitor.intervalMinutes
   const newHour = body.preferredHour !== undefined ? body.preferredHour : monitor.preferredHour
-  const newTz = body.timezone !== undefined ? (body.timezone ?? null) : monitor.timezone
-  const scheduleChanged = body.intervalMinutes !== undefined || body.preferredHour !== undefined || body.timezone !== undefined
+  const newTz = body.timezone !== undefined ? (body.timezone ?? null) : (monitor.timezone ?? null)
+  const scheduleChanged = body.intervalMinutes !== undefined || body.preferredHour !== undefined
+    || newTz !== (monitor.timezone ?? null)
   const nextRunAt = scheduleChanged ? computeNextRunAt(newInterval, newHour, newTz, now, true) : undefined
 
   const { feedSources: fsSrcG, ...restG } = body
@@ -159,8 +181,8 @@ monitorsRouter.get('/', async (c) => {
     : []
 
   const result = [
-    ...ownMonitors.map(m => serializeMonitor(m)),
-    ...globalMonitors.map(m => serializeMonitor(m, true)),
+    ...ownMonitors.map(m => ({ ...serializeMonitor(m), ...monitorRunState(m.id, userId) })),
+    ...globalMonitors.map(m => ({ ...serializeMonitor(m, true), ...monitorRunState(m.id, userId) })),
   ]
   return c.json(result)
 })
@@ -177,10 +199,12 @@ monitorsRouter.post('/', zValidator('json', monitorBody), async (c) => {
   if (body.spaceId && await isSpaceLocked(body.spaceId)) {
     return c.json({ error: 'Monitors cannot be assigned to a locked space — they run web searches on a schedule.' }, 409)
   }
+  if (body.modelId && !await monitorMayUse(body.modelId, { userId })) return c.json(MODEL_REFUSED, 400)
   const now = new Date()
   const id = randomUUID()
   const userRow = await db.select({ settings: users.settings }).from(users).where(eq(users.id, userId)).get()
-  const tz = parseSettings(userRow?.settings ?? '{}').timezone ?? null
+  const userTz = parseSettings(userRow?.settings ?? '{}').timezone || null
+  const tz = body.timezone !== undefined ? (body.timezone ?? null) : userTz
   const nextRunAt = computeNextRunAt(body.intervalMinutes, body.preferredHour, tz, now, true)
 
   await db.insert(monitors).values({
@@ -194,6 +218,7 @@ monitorsRouter.post('/', zValidator('json', monitorBody), async (c) => {
     preferredHour: body.preferredHour ?? null,
     timezone: tz,
     feedSources: body.feedSources?.length ? JSON.stringify(body.feedSources) : null,
+    modelId: body.modelId ?? null,
     isGlobal: false,
     spaceId: body.spaceId ?? null,
     enabled: body.enabled,
@@ -208,7 +233,7 @@ monitorsRouter.post('/', zValidator('json', monitorBody), async (c) => {
 })
 
 // Update own monitor
-monitorsRouter.patch('/:id', zValidator('json', monitorBody.partial()), async (c) => {
+monitorsRouter.patch('/:id', zValidator('json', monitorPatchBody), async (c) => {
   const userId = c.get('userId')
   const id = c.req.param('id')
   const body = c.req.valid('json')
@@ -224,22 +249,23 @@ monitorsRouter.patch('/:id', zValidator('json', monitorBody.partial()), async (c
   if (body.spaceId && await isSpaceLocked(body.spaceId)) {
     return c.json({ error: 'Monitors cannot be assigned to a locked space — they run web searches on a schedule.' }, 409)
   }
+  // An unchanged model is not checked again: a spent budget must not block other edits.
+  if (body.modelId && body.modelId !== monitor.modelId && !await monitorMayUse(body.modelId, { userId })) return c.json(MODEL_REFUSED, 400)
 
   const now = new Date()
   const newInterval = body.intervalMinutes ?? monitor.intervalMinutes
   const newHour = body.preferredHour !== undefined ? body.preferredHour : monitor.preferredHour
+  const newTz = body.timezone !== undefined ? (body.timezone ?? null) : (monitor.timezone ?? null)
   const scheduleChanged = body.intervalMinutes !== undefined || body.preferredHour !== undefined
-  let nextRunAt: Date | undefined
-  const userRow = await db.select({ settings: users.settings }).from(users).where(eq(users.id, userId)).get()
-  const tz = parseSettings(userRow?.settings ?? '{}').timezone ?? null
-  if (scheduleChanged) {
-    nextRunAt = computeNextRunAt(newInterval, newHour, tz, now, true)
-  }
+    || newTz !== (monitor.timezone ?? null)
+  const nextRunAt = scheduleChanged
+    ? computeNextRunAt(newInterval, newHour, newTz, now, true)
+    : undefined
 
   const { feedSources: fsSrc, spaceId: spSrc, ...rest } = body
   await db.update(monitors).set({
     ...rest,
-    timezone: tz,
+    timezone: newTz,
     spaceId: spSrc !== undefined ? (spSrc ?? null) : undefined,
     feedSources: fsSrc !== undefined ? (fsSrc?.length ? JSON.stringify(fsSrc) : null) : undefined,
     ...(nextRunAt ? { nextRunAt } : {}),
@@ -262,8 +288,8 @@ monitorsRouter.delete('/:id', async (c) => {
   return c.json({ ok: true })
 })
 
-// Trigger immediate run
-monitorsRouter.post('/:id/run', async (c) => {
+// Start a run now, in the background; the list reports when it is done
+monitorsRouter.post('/:id/run', rateLimitByUser(chatLimiter, 'monitor-run'), async (c) => {
   const userId = c.get('userId')
   const id = c.req.param('id')
 
@@ -277,12 +303,8 @@ monitorsRouter.post('/:id/run', async (c) => {
     if (!sub) return c.json({ error: 'Not subscribed' }, 403)
   }
 
-  try {
-    if (!await runMonitorNow(monitor, userId)) return c.json({ error: 'Not run: the monitor\'s space is locked, and a monitor searches the web.', code: 'monitor_space_locked' }, 409)
-    return c.json({ ok: true })
-  } catch (e) {
-    return c.json({ error: e instanceof Error ? e.message : 'Run failed' }, 500)
-  }
+  if (!await runMonitorNow(monitor, userId)) return c.json({ error: 'Not run: the monitor\'s space is locked, and a monitor searches the web.', code: 'monitor_space_locked' }, 409)
+  return c.json({ ok: true }, 202)
 })
 
 // List runs for a monitor (current user's runs)

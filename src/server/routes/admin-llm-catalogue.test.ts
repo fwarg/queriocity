@@ -8,7 +8,7 @@ import { Hono } from 'hono'
 import { db, users, setAppSetting } from '../lib/db.ts'
 import { adminRouter } from './admin.ts'
 import { signToken, AUTH_COOKIE } from '../lib/auth.ts'
-import { CATALOGUE_SETTING, loadCatalogue } from '../lib/llm-catalogue.ts'
+import { CATALOGUE_SETTING, DEFAULT_MODELS_SETTING, loadCatalogue, loadDefaultModels } from '../lib/llm-catalogue.ts'
 import { userSpend, getLlmAccess } from '../lib/llm-usage.ts'
 import { startFakeOpenAI } from '../lib/test-support/fake-openai.ts'
 import { envOverride } from '../lib/test-support/env-override.ts'
@@ -31,7 +31,7 @@ beforeAll(async () => {
 })
 
 // The in-memory database is shared by every test file.
-afterAll(async () => { fake.stop(); restoreEnv(); await setAppSetting(CATALOGUE_SETTING, '') })
+afterAll(async () => { fake.stop(); restoreEnv(); await setAppSetting(CATALOGUE_SETTING, ''); await setAppSetting(DEFAULT_MODELS_SETTING, '') })
 
 const request = (method: string, path: string, body?: unknown) => app.request(`/admin${path}`, {
   method,
@@ -100,6 +100,14 @@ describe('admin LLM catalogue', () => {
     expect(res.info).toContain('API key')
   })
 
+  test('lists a saved provider\'s models, and refuses one that is not saved or has no key', async () => {
+    const list = (providerId: string) => request('POST', '/llm-catalogue/list', { providerId })
+    expect((await list('unsaved')).status).toBe(404)
+    const noKey = await list('nokey')
+    expect(noKey.status).toBe(502)
+    expect((await noKey.json()).error).toContain('MISSING_API_KEY is not set')
+  })
+
   test('grants cloud access per provider and lists it with this month\'s usage', async () => {
     const put = (body: unknown) => request('PUT', '/users/llm-admin/llm-access', body)
     expect((await put({ cloudEnabled: true, budgets: { ghost: 5 } })).status).toBe(400)
@@ -135,6 +143,25 @@ describe('admin LLM catalogue', () => {
     c.providers.push({ id: 'lan', label: 'LAN', kind: 'local', baseURL: 'http://192.168.1.20:8000/v1', apiKeyEnv: '', currency: 'EUR', monthlyCap: 0, enabled: true })
     expect((await request('PUT', '/llm-catalogue', c)).status).toBe(200)
     expect((await loadCatalogue()).providers.at(-1)?.kind).toBe('local')
+    expect((await request('PUT', '/llm-catalogue', catalogue())).status).toBe(200)
+  })
+
+  test('sets a local default model, refuses a cloud one, and keeps the catalogue from dropping it', async () => {
+    const c = catalogue()
+    c.providers.push({ id: 'lan', label: 'LAN', kind: 'local', baseURL: 'http://192.168.1.20:8000/v1', apiKeyEnv: '', currency: 'EUR', monthlyCap: 0, enabled: true })
+    c.models.push({ ...c.models[0], id: 'lan-model', providerId: 'lan', role: 'chat' })
+    expect((await request('PUT', '/llm-catalogue', c)).status).toBe(200)
+    expect((await request('PUT', '/default-models', { chat: 'big' })).status).toBe(400)
+    expect((await request('PUT', '/default-models', { chat: 'lan-model' })).status).toBe(200)
+    expect((await (await request('GET', '/llm-catalogue')).json()).defaults).toEqual({ chat: 'lan-model' })
+
+    const dropped = await request('PUT', '/llm-catalogue', catalogue())
+    expect(dropped.status).toBe(409)
+    expect((await dropped.json()).error).toContain('lan-model')
+    expect(await loadCatalogue()).toEqual(c)
+
+    expect((await request('PUT', '/default-models', {})).status).toBe(200)
+    expect(loadDefaultModels()).toEqual({})
     expect((await request('PUT', '/llm-catalogue', catalogue())).status).toBe(200)
   })
 

@@ -116,9 +116,9 @@ describe('error codes', () => {
   const CODES: ErrorCode[] = [
     'too_many_attempts', 'invalid_credentials', 'email_registered',
     'invite_required', 'invite_invalid', 'invite_used', 'invite_expired', 'invite_email_mismatch',
-    'no_credentials', 'wrong_password',
+    'no_credentials', 'wrong_password', 'password_change_required',
     'image_locked',
-    'monitor_space_locked',
+    'monitor_space_locked', 'monitor_model_refused',
   ]
 
   test('every code has a catalog entry', () => {

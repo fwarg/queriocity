@@ -8,8 +8,9 @@ import { ModelPicker } from './ModelPicker.tsx'
 import type { PickableModel } from '@shared/llm-catalogue.ts'
 import { useT } from '../lib/i18n.tsx'
 import type { TranslationKey } from '@shared/i18n/index.ts'
-import { useConfirm } from './confirm.tsx'
+import { useConfirm } from '../hooks/useConfirm.ts'
 import { COLLECTION_MODES, type CollectionMode } from '@shared/context.ts'
+import { COLLECTION_MODE_LABEL_KEYS, COLLECTION_MODE_DESC_KEYS } from '../lib/collection-modes.ts'
 import { GuideLink } from './GuideView.tsx'
 
 type FocusMode = 'flash' | 'balanced' | 'thorough' | 'image'
@@ -26,6 +27,8 @@ interface Props {
   /** The model the default stands for in the current mode. */
   defaultModel?: string
   onModelChange?: (id: string) => void
+  /** Most characters of one attachment the chosen model gets; the server cuts the rest. */
+  attachmentMaxChars?: number
   onCancel?: () => void
   disabled?: boolean
   focusMode: FocusMode
@@ -87,10 +90,17 @@ interface Attachment {
   resourceId?: string
   /** A confidential note: sending it locks the chat. */
   confidential?: boolean
-  /** Cut to the attachment limit; `file` is kept so it can go to the library instead. */
-  truncated?: boolean
+  /** Of the whole file, when `content` was cut to the attachment ceiling. */
   totalChars?: number
+  /** Kept so a document too long to send whole can go to the library instead. */
   file?: File
+}
+
+/** How much of an attachment would reach the model, in thousands of characters; null when all of it does. */
+export function attachmentCut({ content, totalChars }: Pick<Attachment, 'content' | 'totalChars'>, maxChars = Infinity): { shown: number; total: number } | null {
+  const total = totalChars ?? content.length
+  const shown = Math.min(content.length, maxChars)
+  return shown < total ? { shown: Math.round(shown / 1000), total: Math.round(total / 1000) } : null
 }
 
 const FLASH_MAX = 200
@@ -115,7 +125,7 @@ const CATEGORY_LABEL_KEYS: Record<SearchCategory, TranslationKey> = {
   tech: 'category.tech',
 }
 
-export function ChatInput({ models = [], modelId = '', defaultModel, onModelChange, onSubmit, onCancel, disabled, focusMode, onFocusModeChange, searchCategories, onSearchCategoriesChange, collections, selectedCollections, onCollectionsChange, collectionMode = 'auto', onCollectionModeChange, spaceResources = 0, exploreWeb = false, onExploreWebChange, exploreNotes = false, onExploreNotesChange, seed, recipe, onRecipeChange, scopedDocument = null, onScopedDocumentChange, notesAvailable = false, notesFirst = false, onNotesFirstChange, suggestionsEnabled, lockedSpace = false, chatLocked = false, hasHistory = false, related = [], onRelatedSelect, spaceId, onAddedToLibrary }: Props) {
+export function ChatInput({ models = [], modelId = '', defaultModel, onModelChange, attachmentMaxChars, onSubmit, onCancel, disabled, focusMode, onFocusModeChange, searchCategories, onSearchCategoriesChange, collections, selectedCollections, onCollectionsChange, collectionMode = 'auto', onCollectionModeChange, spaceResources = 0, exploreWeb = false, onExploreWebChange, exploreNotes = false, onExploreNotesChange, seed, recipe, onRecipeChange, scopedDocument = null, onScopedDocumentChange, notesAvailable = false, notesFirst = false, onNotesFirstChange, suggestionsEnabled, lockedSpace = false, chatLocked = false, hasHistory = false, related = [], onRelatedSelect, spaceId, onAddedToLibrary }: Props) {
   const t = useT()
   const confirm = useConfirm()
   const [value, setValue] = useState('')
@@ -307,7 +317,7 @@ export function ChatInput({ models = [], modelId = '', defaultModel, onModelChan
     setExtractError('')
     try {
       const att = await extractFileForContext(file)
-      setAttachments(prev => [...prev, { ...att, file: att.truncated ? file : undefined }])
+      setAttachments(prev => [...prev, { ...att, file }])
       setExtractStatus('idle')
     } catch (err: unknown) {
       setExtractStatus('error')
@@ -486,16 +496,16 @@ export function ChatInput({ models = [], modelId = '', defaultModel, onModelChan
       {scopedDocument && <DocumentChip title={scopedDocument.title} onRemove={() => onScopedDocumentChange?.(null)} />}
       {attachments.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
-          {attachments.map((att, i) => (
+          {attachments.map((att, i) => { const cut = attachmentCut(att, attachmentMaxChars); return (
             <div key={i} className="flex flex-wrap items-center gap-1 px-2 py-1 rounded bg-gray-700 text-xs text-gray-200">
               <Paperclip size={10} className="shrink-0 text-gray-400" />
               <span className="truncate max-w-40">{att.filename}</span>
-              {att.truncated && (
+              {cut && (
                 <span className="text-amber-400" title={t('input.truncatedTitle')}>
-                  {t('input.truncated', { shown: Math.round(att.content.length / 1000), total: Math.round((att.totalChars ?? 0) / 1000) })}
+                  {t('input.truncated', cut)}
                 </span>
               )}
-              {att.truncated && att.file && !lockedSpace && (
+              {cut && att.file && !lockedSpace && (
                 <button type="button" onClick={() => moveToLibrary(i)} disabled={extractStatus === 'loading'}
                   className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-gray-600 text-gray-100 hover:bg-gray-500 disabled:opacity-50">
                   <Library size={10} /> {t('input.toLibrary')}
@@ -509,7 +519,7 @@ export function ChatInput({ models = [], modelId = '', defaultModel, onModelChan
                 <X size={10} />
               </button>
             </div>
-          ))}
+          ) })}
         </div>
       )}
       {extractStatus === 'loading' && (
@@ -659,14 +669,6 @@ function DocumentChip({ title, onRemove }: { title: string; onRemove: () => void
       </span>
     </div>
   )
-}
-
-/** Copy for each way of reading the picked collections, keyed by mode. */
-export const COLLECTION_MODE_LABEL_KEYS: Record<CollectionMode, TranslationKey> = {
-  auto: 'collection.mode.auto', excerpts: 'collection.mode.excerpts', whole: 'collection.mode.whole', explore: 'collection.mode.explore',
-}
-const COLLECTION_MODE_DESC_KEYS: Record<CollectionMode, TranslationKey> = {
-  auto: 'collection.modeDesc.auto', excerpts: 'collection.modeDesc.excerpts', whole: 'collection.modeDesc.whole', explore: 'collection.modeDesc.explore',
 }
 
 /** The mode as shown: with nothing picked only a space's resources are read, and there Auto is

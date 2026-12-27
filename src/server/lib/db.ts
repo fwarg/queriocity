@@ -257,6 +257,8 @@ export const monitors = sqliteTable('monitors', {
   preferredHour: integer('preferred_hour'),
   timezone: text('timezone'),
   feedSources: text('feed_sources'),
+  /** A catalogue model id; null runs on the default chat model. */
+  modelId: text('model_id'),
   nextRunAt: integer('next_run_at', { mode: 'timestamp' }),
   lastRunAt: integer('last_run_at', { mode: 'timestamp' }),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),

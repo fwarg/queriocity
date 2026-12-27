@@ -10,7 +10,7 @@ import '../lib/test-support/test-env.ts'
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
 import { Hono } from 'hono'
-import { db, users, setAppSetting } from '../lib/db.ts'
+import { db, users, setAppSetting, sqlite } from '../lib/db.ts'
 import { adminRouter } from './admin.ts'
 import { signToken, AUTH_COOKIE } from '../lib/auth.ts'
 
@@ -72,5 +72,30 @@ describe('user memory token budget', () => {
     const res = await app.request('/admin/settings', { headers: { Cookie: cookie } })
 
     expect(res.status).toBeGreaterThanOrEqual(400)
+  })
+})
+
+describe('context limits', () => {
+  afterAll(() => sqlite.run(`DELETE FROM app_settings WHERE key IN ('rss_feed_chars_budget', 'rss_context_share', 'attachment_chars', 'attachment_context_share')`))
+  const patch = (body: unknown) => app.request('/admin/settings', {
+    method: 'PATCH', headers: { Cookie: adminCookie, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  })
+
+  test('have a share and a ceiling, and come with the models they apply to', async () => {
+    const { contextLimits, contextModels } = await getSettings()
+    expect(contextLimits.rss).toEqual({ sharePercent: 50, ceilingChars: 50_000 })
+    expect(contextModels[0]).toEqual({ label: expect.stringContaining('(default)'), inputChars: expect.any(Number) })
+  })
+
+  test('are saved, with 0 as no ceiling', async () => {
+    expect((await patch({ rssContextShare: 70, rssFeedCharsBudget: 0, attachmentContextShare: 30, attachmentChars: 200_000 })).status).toBe(200)
+    const { contextLimits } = await getSettings()
+    expect(contextLimits).toMatchObject({ rss: { sharePercent: 70, ceilingChars: 0 }, attachment: { sharePercent: 30, ceilingChars: 200_000 } })
+  })
+
+  test('refuse a share or ceiling that would leave nothing', async () => {
+    for (const body of [{ rssContextShare: 0 }, { urlContextShare: 101 }, { rssFeedCharsBudget: 10 }, { attachmentChars: 600_000 }]) {
+      expect((await patch(body)).status).toBe(400)
+    }
   })
 })

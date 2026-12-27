@@ -1,6 +1,6 @@
 import { generateText } from 'ai'
 import { sqlite } from '../db.ts'
-import { getSmallModel, SMALL_MODEL_INPUT_CHARS } from '../llm.ts'
+import { getSmallModel, smallModelInputChars } from '../llm.ts'
 import { relatedResources, type RelatedThresholds } from './related.ts'
 import { addSeeAlso, saveNote } from './notes.ts'
 import { wikilinkFor } from '../../../shared/wikilinks.ts'
@@ -57,7 +57,7 @@ async function pickWithModel(note: { title: string; body: string }, candidates: 
     const row = sqlite.query('SELECT summary FROM uploaded_files WHERE id = ?').get(c.id) as { summary: string | null } | null
     return `${i + 1}. ${c.filename}${row?.summary ? ` — ${row.summary}` : ''}`
   })
-  const noteChars = Math.floor(SMALL_MODEL_INPUT_CHARS * NOTE_SHARE)
+  const noteChars = Math.floor(smallModelInputChars() * NOTE_SHARE)
   const { text } = await generateText({
     model: getSmallModel(),
     system: SYSTEM,

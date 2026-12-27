@@ -1,7 +1,5 @@
 import { useState, useCallback } from 'react'
 import { fetchModelChoices } from '../lib/api.ts'
-import { useConfirm } from '../components/confirm.tsx'
-import { useT } from '../lib/i18n.tsx'
 import type { DefaultModel, ModelChoices, PickableModel } from '@shared/llm-catalogue.ts'
 
 type FocusMode = 'flash' | 'balanced' | 'thorough' | 'image'
@@ -24,17 +22,13 @@ interface Options {
   enabled: boolean
   /** The user's thorough-mode thinking setting, which picks the default model thorough researches on. */
   useThinking: boolean
-  /** The user has already confirmed that cloud models are not private. */
-  cloudAcknowledged: boolean
-  /** Stores that confirmation with the user's settings. */
-  onAcknowledge: () => Promise<void>
+  /** Whether the user accepts cloud models, asking the first time (useCloudConsent). */
+  cloudConsent: () => Promise<boolean>
 }
 
 /** The per-message model pick: what the user may choose from, the choice for the next message,
  *  and how much context that message's model has. */
-export function useModelPicker({ focusMode, locked, enabled, useThinking, cloudAcknowledged, onAcknowledge }: Options) {
-  const t = useT()
-  const confirm = useConfirm()
+export function useModelPicker({ focusMode, locked, enabled, useThinking, cloudConsent }: Options) {
   const [choices, setChoices] = useState<ModelChoices | null>(null)
   const [picked, setPicked] = useState('')
 
@@ -45,13 +39,9 @@ export function useModelPicker({ focusMode, locked, enabled, useThinking, cloudA
   }, [enabled])
   const reset = useCallback(() => setPicked(''), [])
 
-  /** The first cloud pick asks once whether the user accepts that the prompt leaves the server. */
   const choose = async (id: string) => {
     const model = choices?.models.find(m => m.id === id)
-    if (model?.kind === 'cloud' && !cloudAcknowledged) {
-      if (!await confirm({ message: t('model.ackMessage'), confirmLabel: t('model.ackConfirm') })) return
-      await onAcknowledge()
-    }
+    if (model?.kind === 'cloud' && !await cloudConsent()) return
     setPicked(id)
   }
 
@@ -59,11 +49,14 @@ export function useModelPicker({ focusMode, locked, enabled, useThinking, cloudA
   // A pick that no longer fits (mode switched, budget spent) is dropped rather than sent and refused.
   const pickedModel = available.find(m => m.id === picked)
   const fallback = defaultFor(choices, focusMode, useThinking)
+  const meterBudget = pickedModel?.budgetChars ?? fallback?.budgetChars
   return {
     available, picked: pickedModel ? picked : '', choose, reset, refresh,
     /** The model the next message gets when nothing is picked. */
     defaultModel: fallback?.model,
-    meterBudget: pickedModel?.budgetChars ?? fallback?.budgetChars,
+    meterBudget,
+    /** Most characters of one attachment the next message's model gets; more is cut. */
+    attachmentMaxChars: meterBudget !== undefined && choices?.attachmentSharePercent ? Math.floor(meterBudget * choices.attachmentSharePercent / 100) : undefined,
     meterModel: pickedModel?.label,
   }
 }

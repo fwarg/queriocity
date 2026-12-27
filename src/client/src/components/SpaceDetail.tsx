@@ -5,7 +5,7 @@ import { ChatRow, type ChatSummary } from './ChatRow.tsx'
 import { EmptyState, PRIMARY_BTN, RowAction } from './ui.tsx'
 import { TagResourcePicker } from './TagResourcePicker.tsx'
 import { byTypeThenTitle, ResourceTypeIcon } from './ResourceFilters.tsx'
-import { useConfirm } from './confirm.tsx'
+import { useConfirm } from '../hooks/useConfirm.ts'
 import {
   fetchFiles, recreateChatMemories,
   fetchSpaceMemories, createSpaceMemory, updateSpaceMemory, deleteSpaceMemory, compactSpaceMemories, recreateAllSpaceMemories, clearSpaceMemories,

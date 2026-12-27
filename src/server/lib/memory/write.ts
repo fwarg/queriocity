@@ -3,11 +3,11 @@
 import { generateText } from 'ai'
 import { randomUUID } from 'crypto'
 import { db, spaceMemories, sqlite, getNumberSetting } from '../db.ts'
-import { eq } from 'drizzle-orm'
-import { getSmallModel, SMALL_MODEL_INPUT_CHARS } from '../llm.ts'
+import { and, eq, ne } from 'drizzle-orm'
+import { getSmallModel, smallModelInputChars } from '../llm.ts'
 import { embedTexts } from '../embeddings.ts'
 import { type MemorySource, type RankableSource, type MemoryFact, MEMORY_MAX_SOURCES, slimSource, dedupeByUrl, unionSources, pickFallbackSources, mapFactCitations } from './sources.ts'
-import { getSpaceMemories, embedMemory, backfillMemoryEmbeddings, nearestMemoryIds } from './store.ts'
+import { getSpaceMemories, embedMemory, deleteMemoryEmbeddings, backfillMemoryEmbeddings, nearestMemoryIds } from './store.ts'
 import { log } from '../log.ts'
 import { nowSeconds } from '../epoch.ts'
 
@@ -101,28 +101,30 @@ async function planMemoryWrites(facts: MemoryFact[], candidates: MemoryRow[]): P
   }
 }
 
-/** Save several extracted facts in one pass — one planning call for the batch, not one per fact. */
+/** Save several extracted facts in one pass — one planning call for the batch, not one per fact.
+ *  Returns the ids of the rows it added or updated, so a failed replacement can roll them back. */
 export async function saveMemories(
   spaceId: string,
   facts: Array<string | MemoryFact>,
   source: 'tool' | 'extraction' | 'manual',
   sessionId?: string,
-): Promise<void> {
+): Promise<string[]> {
   // Sources ride inside the fact object through both filters below — a parallel array would
   // desync at the trim and the novelty filter and mis-attribute a source to the wrong fact.
   const trimmed: MemoryFact[] = facts
     .map(f => (typeof f === 'string' ? { text: f.trim() } : { ...f, text: f.text.trim() }))
     .filter(f => f.text)
-  if (!trimmed.length) return
+  if (!trimmed.length) return []
 
   const existing = await db.select().from(spaceMemories).where(eq(spaceMemories.spaceId, spaceId))
   // Exact containment is settled without troubling the model.
   const novel = trimmed.filter(f => !existing.some(m => m.content.includes(f.text)))
-  if (!novel.length) return
+  if (!novel.length) return []
 
   const candidates = await conflictCandidates(existing, novel.map(f => f.text))
   const writes = await planMemoryWrites(novel, candidates)
 
+  const touched = new Set<string>()
   let added = 0, updated = 0, skipped = 0
   for (const w of writes) {
     if (w.op === 'NOOP') { skipped++; continue }
@@ -132,13 +134,16 @@ export async function saveMemories(
         .set({ content: w.fact, sources: w.sources ?? null, checkedAt: null, updatedAt: new Date() })
         .where(eq(spaceMemories.id, w.targetId))
       await embedMemory(w.targetId, w.fact)
+      touched.add(w.targetId)
       updated++
       continue
     }
-    await saveMemory(spaceId, w.fact, source, sessionId, w.sources)
+    const id = await saveMemory(spaceId, w.fact, source, sessionId, w.sources)
+    if (id) touched.add(id)
     added++
   }
   log.info(`  [memory] saved ${added} added, ${updated} updated, ${skipped} redundant (${candidates.length} candidates considered)`)
+  return [...touched]
 }
 
 /** Save a memory with basic dedup (exact substring match). */
@@ -199,15 +204,14 @@ function sessionExists(sessionId: string): boolean {
 /** Output: one note per line prefixed with "- ", or "NONE"; `[N]` markers are kept for mapFactCitations. */
 const EXTRACT_SYSTEM = `Extract noteworthy facts, preferences, decisions, or research findings from this conversation that would be useful in future conversations in this space. Write each as a single self-contained note of 1-3 sentences — include enough context that it stands on its own later. Preserve any [N] citation markers from the assistant's message that support the note. Output one note per line, prefixed with "- ". Only durable, useful information — skip ephemeral details. If there is nothing worth keeping, output "NONE".`
 
-/** Extract memories from a completed chat using the small model. */
-export async function extractMemoriesPostHoc(
-  spaceId: string,
-  sessionId: string,
+/** Extract memories from a completed chat without saving them yet. */
+export async function extractMemoryFacts(
   userContent: string,
   assistantContent: string,
   turnSources: RankableSource[] = [],
-): Promise<void> {
-  if (!userContent.trim()) return
+  signal?: AbortSignal,
+): Promise<MemoryFact[]> {
+  if (!userContent.trim() || signal?.aborted) return []
   const t0 = performance.now()
 
   // Clamped to what the configured small model can actually accept. The admin setting allows up to
@@ -215,14 +219,16 @@ export async function extractMemoriesPostHoc(
   // rather than extracting less. A non-numeric setting falls back to 6000 (getNumberSetting): as NaN,
   // `slice(-NaN)` would silently return the *whole* string, disabling the limit rather than tripping it.
   const configured = await getNumberSetting('memory_extract_chars', 6000)
-  const maxChars = Math.min(configured, SMALL_MODEL_INPUT_CHARS)
+  const maxChars = Math.min(configured, smallModelInputChars())
   const combined = `User: ${userContent}\n\nAssistant: ${assistantContent}`
   const result = await generateText({
     model: getSmallModel(),
     system: EXTRACT_SYSTEM,
     prompt: combined.slice(-maxChars),
     maxOutputTokens: 600,
+    abortSignal: signal,
   })
+  if (signal?.aborted) return []
 
   const mapped = result.text.split('\n')
     .map(l => l.replace(/^-\s*/, '').trim())
@@ -235,11 +241,94 @@ export async function extractMemoriesPostHoc(
   // Serial, not Promise.all: a local reranker is happier with one request at a time.
   const facts: MemoryFact[] = []
   for (const f of mapped) {
+    if (signal?.aborted) return []
     facts.push(f.sources !== undefined ? f : { text: f.text, sources: await pickFallbackSources(f.text, turnSources) })
   }
+  log.info(`  [memory] extracted ${facts.length} facts in ${Math.round(performance.now() - t0)}ms (small model)`)
+  return facts
+}
 
+/** Extract memories from a completed chat using the small model. */
+export async function extractMemoriesPostHoc(
+  spaceId: string,
+  sessionId: string,
+  userContent: string,
+  assistantContent: string,
+  turnSources: RankableSource[] = [],
+  signal?: AbortSignal,
+): Promise<void> {
+  const facts = await extractMemoryFacts(userContent, assistantContent, turnSources, signal)
+  if (!facts.length || signal?.aborted) return
   // One planning call for the whole batch: routing each fact through saveMemory individually
   // would cost an extra small-model round-trip per fact on every turn.
   await saveMemories(spaceId, facts, 'extraction', sessionId)
-  log.info(`  [memory] post-hoc extracted ${facts.length} facts in ${Math.round(performance.now() - t0)}ms (small model)`)
+}
+
+export interface ExtractedMemoryBatch {
+  sessionId: string
+  facts: MemoryFact[]
+}
+
+/** Replace automatic memories with freshly extracted facts, keeping manual and always-keep rows.
+ *
+ *  Old rows are not removed until every extraction has succeeded; if saving the replacement fails
+ *  or is aborted, the old rows are restored and any new rows/vectors are rolled back. Scoped to one
+ *  session when `opts.sessionId` is given, otherwise to the whole space. */
+export async function replaceExtractedMemories(
+  spaceId: string,
+  batches: ExtractedMemoryBatch[],
+  opts: { sessionId?: string; signal?: AbortSignal } = {},
+): Promise<void> {
+  const { sessionId, signal } = opts
+  if (signal?.aborted) throw new Error('Aborted')
+  const scope = sessionId
+    ? and(eq(spaceMemories.spaceId, spaceId), eq(spaceMemories.sessionId, sessionId), ne(spaceMemories.source, 'manual'), eq(spaceMemories.alwaysKeep, false))
+    : and(eq(spaceMemories.spaceId, spaceId), ne(spaceMemories.source, 'manual'), eq(spaceMemories.alwaysKeep, false))
+  const previous = await db.select().from(spaceMemories).where(scope)
+  const hasFacts = batches.some(b => b.facts.length > 0)
+  if (!previous.length && !hasFacts) return
+
+  // Snapshot every surviving row, since saveMemory/saveMemories can merge a new fact into an
+  // existing manual/pinned row in place. A rollback must undo that too, not only delete new rows.
+  const previousIds = new Set(previous.map(r => r.id))
+  const survivors = (await db.select().from(spaceMemories).where(eq(spaceMemories.spaceId, spaceId)))
+    .filter(r => !previousIds.has(r.id))
+
+  const touched = new Set<string>()
+  try {
+    if (previous.length) await db.delete(spaceMemories).where(scope)
+    for (const batch of batches) {
+      if (signal?.aborted) throw new Error('Aborted')
+      if (!batch.facts.length) continue
+      for (const id of await saveMemories(spaceId, batch.facts, 'extraction', batch.sessionId)) touched.add(id)
+    }
+    if (signal?.aborted) throw new Error('Aborted')
+  } catch (e) {
+    const survivorById = new Map(survivors.map(r => [r.id, r]))
+    const created = [...touched].filter(id => !survivorById.has(id))
+    if (created.length) {
+      const placeholders = created.map(() => '?').join(',')
+      sqlite.prepare(`DELETE FROM space_memories WHERE id IN (${placeholders})`).run(...created)
+      deleteMemoryEmbeddings(created)
+    }
+    for (const [id, original] of survivorById) {
+      if (!touched.has(id)) continue
+      await db.update(spaceMemories).set({
+        content: original.content,
+        source: original.source,
+        sessionId: original.sessionId,
+        alwaysKeep: original.alwaysKeep,
+        sources: original.sources,
+        checkedAt: original.checkedAt,
+        updatedAt: original.updatedAt,
+      }).where(eq(spaceMemories.id, id))
+      // Its vector may have been rewritten from the new content; drop it and re-embed the old.
+      deleteMemoryEmbeddings([id])
+      await embedMemory(id, original.content)
+    }
+    // Previous rows' vectors are left untouched until success, so re-inserting restores both.
+    if (previous.length) await db.insert(spaceMemories).values(previous)
+    throw e
+  }
+  deleteMemoryEmbeddings(previous.map(r => r.id))
 }

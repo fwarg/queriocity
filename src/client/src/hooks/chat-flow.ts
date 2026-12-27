@@ -1,5 +1,5 @@
-/** The rules useChat applies to its runs, kept out of the hook so they can be tested: no React
- *  renderer is installed, so what a run does to a screen can only be checked by driving it here. */
+/** The rules useChat applies to its runs, kept out of the hook so they can be tested
+ *  without rendering; useChat.test.tsx covers the hook around them. */
 
 import type { Message } from '../lib/api.ts'
 import { errorMessage } from '../lib/errors.ts'

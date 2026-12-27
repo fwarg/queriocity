@@ -13,6 +13,8 @@ const GRACE_MS = config.streamResumeGraceMs
 /** How long a finished run stays replayable, for a client that reconnects just after the end. */
 const FINISHED_TTL_MS = 2 * 60 * 1000
 const MAX_RUNS = 200
+/** Keep replay memory bounded; once exceeded, the oldest payloads are dropped from the front. */
+const MAX_RUN_EVENT_CHARS = 1_000_000
 
 /** How long an egress approval waits for the user before it is refused. */
 export const APPROVAL_TIMEOUT_MS = config.egressApprovalTimeoutMs
@@ -28,8 +30,12 @@ interface PendingApproval {
 export interface LiveRun {
   sessionId: string
   userId: string
-  /** Serialized SSE payloads, in emission order. Index + 1 is the SSE event id. */
+  /** Retained serialized SSE payloads, in emission order. Index 0 has SSE event id `firstEventId`. */
   events: string[]
+  /** SSE event id of `events[0]` (1-based); rises as old payloads are dropped to bound memory. */
+  firstEventId: number
+  /** Total characters currently held in `events`. */
+  eventChars: number
   done: boolean
   /** Its chat was deleted: whatever the generation still produces must not be stored. */
   discarded: boolean
@@ -51,9 +57,13 @@ function sweep(): void {
     if (run.done && now - run.updatedAt > FINISHED_TTL_MS) runs.delete(id)
   }
   if (runs.size >= MAX_RUNS) {
-    // Oldest-first eviction; a dropped run simply becomes unresumable.
-    const byAge = [...runs.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt)
-    for (const [id] of byAge.slice(0, Math.ceil(MAX_RUNS / 4))) runs.delete(id)
+    // Evict finished runs oldest-first. Never drop an active run: a client may still need to
+    // resume, stop or answer its approval, even though the map is over its soft cap.
+    const finishedByAge = [...runs.entries()]
+      .filter(([, run]) => run.done)
+      .sort((a, b) => a[1].updatedAt - b[1].updatedAt)
+    const overflow = runs.size - MAX_RUNS + Math.ceil(MAX_RUNS / 4)
+    for (const [id] of finishedByAge.slice(0, overflow)) runs.delete(id)
   }
 }
 
@@ -63,7 +73,7 @@ export function startRun(sessionId: string, userId: string): LiveRun {
   const previous = runs.get(sessionId)
   if (previous && !previous.done) abandonRun(previous)
   const run: LiveRun = {
-    sessionId, userId, events: [], done: false, discarded: false,
+    sessionId, userId, events: [], firstEventId: 1, eventChars: 0, done: false, discarded: false,
     controller: new AbortController(), updatedAt: Date.now(), waiters: [],
     approvals: new Map(),
   }
@@ -75,12 +85,26 @@ export function getRun(sessionId: string): LiveRun | undefined {
   return runs.get(sessionId)
 }
 
+/** The id of the latest recorded event, or 0 when none has been recorded yet. */
+export function lastEventId(run: LiveRun): number {
+  return run.firstEventId + run.events.length - 1
+}
+
 /** Records a payload and returns its SSE event id (1-based). */
 export function appendEvent(run: LiveRun, data: string): number {
+  const id = lastEventId(run) + 1
   run.events.push(data)
+  run.eventChars += data.length
+  // Keep at least the newest event even if one payload alone exceeds the cap.
+  while (run.events.length > 1 && run.eventChars > MAX_RUN_EVENT_CHARS) {
+    const dropped = run.events.shift()
+    if (dropped === undefined) break
+    run.eventChars -= dropped.length
+    run.firstEventId++
+  }
   run.updatedAt = Date.now()
   wake(run)
-  return run.events.length
+  return id
 }
 
 /** `ttlMs` is a parameter rather than read straight from the constant so the eviction path can be
@@ -141,9 +165,9 @@ function wake(run: LiveRun): void {
   for (const resolve of waiters) resolve()
 }
 
-/** Resolves once more events exist beyond `haveCount`, or the run ends. */
-export function waitForEvents(run: LiveRun, haveCount: number, timeoutMs: number): Promise<void> {
-  if (run.done || run.events.length > haveCount) return Promise.resolve()
+/** Resolves once more events exist beyond `lastSeenId`, or the run ends. */
+export function waitForEvents(run: LiveRun, lastSeenId: number, timeoutMs: number): Promise<void> {
+  if (run.done || lastEventId(run) > lastSeenId) return Promise.resolve()
   return new Promise(resolve => {
     const timer = setTimeout(() => {
       run.waiters = run.waiters.filter(w => w !== onEvent)

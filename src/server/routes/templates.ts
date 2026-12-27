@@ -62,10 +62,12 @@ function recipeColumns(body: Partial<z.infer<typeof templateBody>>) {
   }
 }
 
-const templateBody = z.object({
+/** Fields shared by create and update. Defaults live on the create schema only: Zod keeps a
+ *  field's default after `.partial()`, so a PATCH without `suggestedMode` would reset it. */
+const templateFields = {
   name: z.string().min(1).max(100),
   promptText: z.string().min(1).max(10000),
-  suggestedMode: z.enum(['flash', 'balanced', 'thorough', 'image']).default('balanced'),
+  suggestedMode: z.enum(['flash', 'balanced', 'thorough', 'image']),
   description: z.string().max(200).optional(),
   instructionText: z.string().max(MAX_INSTRUCTION_TEXT).optional(),
   instructionNoteIds: z.array(z.string()).max(MAX_INSTRUCTION_NOTES).optional(),
@@ -75,7 +77,14 @@ const templateBody = z.object({
     collectionMode: z.enum(COLLECTION_MODES).optional(),
     exploreWeb: z.boolean().optional(),
   }).optional(),
+}
+
+const templateBody = z.object({
+  ...templateFields,
+  suggestedMode: templateFields.suggestedMode.default('balanced'),
 })
+
+const templatePatchBody = z.object(templateFields).partial()
 
 templatesRouter.post('/', zValidator('json', templateBody), async (c) => {
   const userId = c.get('userId')
@@ -93,7 +102,7 @@ templatesRouter.post('/', zValidator('json', templateBody), async (c) => {
   return c.json(templateJson(userId, row), 201)
 })
 
-templatesRouter.patch('/:id', zValidator('json', templateBody.partial()), async (c) => {
+templatesRouter.patch('/:id', zValidator('json', templatePatchBody), async (c) => {
   const userId = c.get('userId')
   const id = c.req.param('id')
   const body = c.req.valid('json')

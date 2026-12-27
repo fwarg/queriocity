@@ -2,21 +2,21 @@ import { db, chatSessions, messages, users, parseSettings } from './db.ts'
 import { eq } from 'drizzle-orm'
 import { randomUUID } from 'crypto'
 import type { SearchResult } from './search/index.ts'
-import { localTurnModels } from './llm.ts'
 import { extractMemoriesPostHoc, toMemorySources } from './memory/index.ts'
 import { CitationNormalizer } from './citation-normalizer.ts'
 import { indexContents } from './chat-indexer.ts'
 import { nullStream } from './researcher-stream.ts'
 import { EMPTY_ANSWER_MESSAGE } from './answer.ts'
 import { runTurn, createSink, type TurnContext } from './turn/index.ts'
-import { defaultAnswerModel } from './cloud-models.ts'
+import { answerModelOf, attachAnswer, resolveTurnModels, type ResolvedModels } from './cloud-models.ts'
 import { log } from './log.ts'
 
 /** Flash is not offered: it never searches, so a fixed prompt on a schedule would repeat itself. */
 export const MONITOR_MODES = ['balanced', 'thorough'] as const
 export type MonitorMode = typeof MONITOR_MODES[number]
 
-const MONITOR_TIMEOUT_MS = 300_000
+// Nobody is waiting on a monitor, and a local model can need minutes just to read a large news digest.
+const MONITOR_TIMEOUT_MS = 900_000
 const MONITOR_MAX_STEPS = 6
 
 /** Run a single-message chat non-interactively and save the session to DB. */
@@ -28,6 +28,7 @@ export async function executeChatAndSave({
   focusMode,
   spaceId,
   feedItems,
+  resolved,
 }: {
   sessionId: string
   userId: string
@@ -36,6 +37,8 @@ export async function executeChatAndSave({
   focusMode: MonitorMode
   spaceId?: string
   feedItems?: SearchResult[]
+  /** The models to run on (resolveMonitorModels); the defaults when absent. */
+  resolved?: ResolvedModels
 }): Promise<void> {
   const msgs = [{ role: 'user' as const, content: promptText }]
   const now = new Date()
@@ -47,12 +50,11 @@ export async function executeChatAndSave({
 
   const userRow = await db.select({ settings: users.settings }).from(users).where(eq(users.id, userId)).get()
   const settings = parseSettings(userRow?.settings ?? '{}')
-  // Monitors always run on the local models, whatever the user may pick for interactive chats,
-  // and thorough monitors stay on the chat model rather than the thinking one.
-  const models = localTurnModels()
+  const run = resolved ?? await resolveTurnModels({ userId, focusMode, locked: false, cloudAcknowledged: false })
   const ctx: TurnContext = {
     userId, sid: sessionId, msgs, pinned: new Set(), focusMode, spaceId, locked: false,
-    models: { ...models, thinking: models.chat },
+    // Thorough monitors stay on the chat model rather than the thinking one.
+    models: { ...run.models, thinking: run.models.chat },
     settings, customPrompt: settings.customPrompt, collections: [],
     abortSignal: AbortSignal.timeout(MONITOR_TIMEOUT_MS),
     monitor: { feedItems, maxStepsOverride: focusMode === 'balanced' ? MONITOR_MAX_STEPS : undefined },
@@ -73,13 +75,14 @@ export async function executeChatAndSave({
   }
 
   const savedAt = new Date()
+  const answerId = randomUUID()
   await db.insert(messages).values({
-    id: randomUUID(), sessionId, role: 'assistant', content: fullContent,
+    id: answerId, sessionId, role: 'assistant', content: fullContent,
     sources: JSON.stringify(result.sources),
-    // Monitors always answer on the default chat model.
-    model: JSON.stringify(defaultAnswerModel(models.chat)),
+    model: JSON.stringify({ ...answerModelOf(run, focusMode, result.answeredBy), ...(run.fallback && { fallback: run.fallback.reason }) }),
     createdAt: savedAt,
   })
+  attachAnswer(run, answerId)
   await db.update(chatSessions).set({ updatedAt: savedAt }).where(eq(chatSessions.id, sessionId))
 
   if (spaceId && fullContent) {

@@ -3,7 +3,7 @@ import { ChevronRight } from 'lucide-react'
 import { fetchNoteRevisions, restoreNoteRevision, type NoteRevision } from '../lib/api.ts'
 import { useLang, useT } from '../lib/i18n.tsx'
 import { errorMessage } from '../lib/errors.ts'
-import { useConfirm } from './confirm.tsx'
+import { useConfirm } from '../hooks/useConfirm.ts'
 import { HUMAN_AUTHOR } from '@shared/note-trust.ts'
 
 /** A note's earlier versions — what the model replaced when it reworked its draft — each restorable.

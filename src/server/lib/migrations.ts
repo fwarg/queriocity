@@ -372,6 +372,8 @@ export const MIGRATIONS: ReadonlyArray<(sqlite: Database) => void> = [
     CREATE INDEX idx_research_traces_session ON research_traces(session_id);
     CREATE INDEX idx_research_traces_created ON research_traces(created_at);
   `),
+  // 4 → 5: the catalogue model a monitor runs on; null for the default chat model.
+  sqlite => sqlite.run('ALTER TABLE monitors ADD COLUMN model_id TEXT'),
 ]
 
 export const LATEST_VERSION = BASELINE_VERSION + MIGRATIONS.length

@@ -75,6 +75,17 @@ const TOOL_BUDGET_RESERVE_FRACTION = config.toolBudgetReserveFraction
 // Fraction of the history sub-budget the small-model summary of dropped messages may itself
 // consume when history compression is enabled (comes out of that sub-budget, not additive).
 const COMPRESS_SUMMARY_FRACTION = 0.12
+// Room for the notes added to the system prompt, and the tool-call wrapping, around initial results.
+const PROMPT_NOTES_CHARS = 1500
+// What numbering a result adds to its JSON: `,"index":123,`.
+const RESULT_INDEX_CHARS = 15
+
+/** The leading results whose JSON fits in `maxChars`. */
+function fitResults(results: SearchResult[], maxChars: number): SearchResult[] {
+  let used = 0
+  const end = results.findIndex(r => (used += JSON.stringify(r).length + RESULT_INDEX_CHARS) > maxChars)
+  return end === -1 ? results : results.slice(0, end)
+}
 
 // Returned from web_search once search is confirmed unavailable, so the model stops
 // burning its remaining steps on futile searches and answers with what it already has.
@@ -278,6 +289,13 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
     log.debug(`  [researcher] search budget: ${limitedBudget.queriesRemaining} quer${limitedBudget.queriesRemaining === 1 ? 'y' : 'ies'} left (stated in the prompt)`)
   }
 
+  const ctxLimit = model.contextTokens
+  // Reserve TOOL_BUDGET_RESERVE_FRACTION of the total input budget for tools up front, so history
+  // trimming can never eat into the room tools need, however long the conversation is.
+  const totalInputTokens = ctxLimit * CONTEXT_RESERVE_FRACTION
+  const historyBudgetTokens = Math.floor(totalInputTokens * (1 - TOOL_BUDGET_RESERVE_FRACTION))
+  const summaryBudgetChars = compressHistory ? Math.floor(tokensToChars(historyBudgetTokens) * COMPRESS_SUMMARY_FRACTION) : 0
+
   // Inject pre-executed search results as a fake tool exchange so the model
   // sees them as already done and continues from there. Also note in the system
   // prompt that initial research has been done to discourage redundant searches.
@@ -287,10 +305,17 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
       : m
   )
   let augmentedMessages: ModelMessage[] = cleanMessages
-  if (initialResults?.length && initialQueries?.length) {
+  // Cut to what fits beside the question: history can be trimmed to make room, these cannot.
+  const initialRoom = tokensToChars(historyBudgetTokens) - summaryBudgetChars - system.length - PROMPT_NOTES_CHARS
+    - JSON.stringify(cleanMessages.at(-1) ?? '').length - JSON.stringify(prefetchedUrls ?? []).length
+  const fittedInitial = fitResults(initialResults ?? [], initialRoom)
+  if (initialResults && fittedInitial.length < initialResults.length) {
+    log.warn(`  [researcher] initial results trimmed to fit context: ${fittedInitial.length}/${initialResults.length} kept`)
+  }
+  if (fittedInitial.length && initialQueries?.length) {
     system += `\n\nNote: an initial search has already been performed and the results are in the conversation. Use different, more specific queries for your follow-up search.`
     const args = { queries: initialQueries }
-    const indexedInitial = initialResults.map(r => ({ ...r, index: nextIndex++ }))
+    const indexedInitial = fittedInitial.map((r, i) => ({ ...r, index: nextIndex + i }))
     for (const r of indexedInitial) { sourceIndexByUrl.set(r.url, r.index); noteSource(r.url, r.title) }
     augmentedMessages = [
       ...cleanMessages,
@@ -299,6 +324,9 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
       { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'pre-0', toolName: 'web_search', output: { type: 'json', value: indexedInitial } }] },
     ]
   }
+
+  // The caller lists every initial result as a source, so later ones are numbered after all of them.
+  if (initialQueries?.length) nextIndex += initialResults?.length ?? 0
 
   if (prefetchedUrls?.length) {
     system += `\n\nNote: the following URL(s) have already been fetched and numbered as results below. Use this content to answer the user's question directly, and cite each page by its result number like any search hit.`
@@ -322,15 +350,8 @@ export async function runResearcher({ messages, focusMode, userId, model, abortS
     }
   }
 
-  const ctxLimit = model.contextTokens
-  // Reserve TOOL_BUDGET_RESERVE_FRACTION of the total input budget for tools up front, so history
-  // trimming can never eat into the room tools need, however long the conversation is.
-  const totalInputTokens = ctxLimit * CONTEXT_RESERVE_FRACTION
-  const historyBudgetTokens = Math.floor(totalInputTokens * (1 - TOOL_BUDGET_RESERVE_FRACTION))
-
   let contextReport: ContextReport
   if (compressHistory) {
-    const summaryBudgetChars = Math.floor(tokensToChars(historyBudgetTokens) * COMPRESS_SUMMARY_FRACTION)
     // Reserve the summary's own cost out of the history sub-budget up front, so kept-messages +
     // summary together still respect historyBudgetTokens.
     const dropBudgetTokens = historyBudgetTokens - Math.ceil(summaryBudgetChars / CHARS_PER_TOKEN)

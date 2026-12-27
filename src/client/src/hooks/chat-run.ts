@@ -1,6 +1,6 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react'
 import type { Message, Source, FileSource } from '../lib/api.ts'
-import type { LogStep } from '../components/ProgressLog.tsx'
+import type { LogStep } from '../lib/log-step.ts'
 import type { TFunction } from '../lib/i18n.tsx'
 import type { TranslationKey } from '@shared/i18n/index.ts'
 import type { ContextReport } from '@shared/context.ts'

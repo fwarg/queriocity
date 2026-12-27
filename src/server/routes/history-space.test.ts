@@ -69,6 +69,15 @@ describe('GET /history?spaceId', () => {
     expect(items.every((s: { spaceId: string | null }) => s.spaceId === OLD_SPACE)).toBe(true)
   })
 
+  test('malformed pagination falls back and negative limits clamp', async () => {
+    const malformed = await get('/history?limit=abc&offset=-5')
+    expect(malformed.status).toBe(200)
+    expect((await malformed.json()).items).toHaveLength(PAGE)
+    const negative = await get('/history?limit=-1')
+    expect(negative.status).toBe(200)
+    expect((await negative.json()).items).toHaveLength(1)
+  })
+
   test('another user cannot read chats in a space they do not own', async () => {
     const now = new Date()
     await db.insert(users).values({

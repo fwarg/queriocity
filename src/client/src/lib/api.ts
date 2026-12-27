@@ -6,7 +6,8 @@ import type { ContextReport } from '@shared/context.ts'
 import type { NoteStatus, NoteTrust } from '@shared/note-trust.ts'
 import type { ActiveRecipe, RecipeSettings } from '@shared/recipes.ts'
 import type { ApiErrorBody, ErrorCode } from '@shared/error-codes.ts'
-import type { LlmCatalogue, LlmAccess, UsageRow, AnswerModel, ModelChoices } from '@shared/llm-catalogue.ts'
+import type { LlmCatalogue, ListedModel, DefaultModels, DefaultModelRole, LlmAccess, UsageRow, AnswerModel, ModelChoices } from '@shared/llm-catalogue.ts'
+import type { ContextLimit, ContextLimitKind } from '@shared/context-limits.ts'
 import type { CollectionMode } from '@shared/context.ts'
 import type { MessageFeedback } from '@shared/feedback.ts'
 
@@ -518,11 +519,11 @@ export async function ingestUrl(url: string): Promise<{ fileId: string; filename
   return requestJson(`${BASE}/files/ingest-url`, 'Failed to ingest URL', { method: 'POST', json: { url } })
 }
 
-export async function fetchAdminSettings(): Promise<{ memoryTokenBudget: number; userMemoryTokenBudget: number; dreamHour: number; dreamThreshold: number; dreamTarget: number; dreamDeep: boolean; memoryExtractChars: number; rerankTopN: number; ragTopK: number; ragMinRelevance: number; ragMinSimilarity: number; relatedMinSimilarity: number; relatedMinRelevance: number; rerankEnabled: boolean; attachmentChars: number; spaceRagBudget: number; notesRagBudget: number; topicMinSimilarity: number; tagMatchSimilarity: number; tagPlaceSimilarity: number; collectionFullTextTokens: number; collectionFullTextTokensCloud: number; collectionExploreMaxSteps: number; collectionExploreMinRelevance: number; researchMaxTokens: number; queryReformulation: boolean; chatTitleModel: boolean; rssFeedCharsBudget: number; fetchMaxPages: number; fetchMaxUrlContextChars: number; fetchSummarizeOverflow: boolean; compressHistoryOverflow: boolean; resourceSummary: boolean; limits: { smallModelInputChars: number; embedInputChars: number; scrapeMaxChars: number; minUrlContextChars: number } }> {
+export async function fetchAdminSettings(): Promise<{ memoryTokenBudget: number; userMemoryTokenBudget: number; dreamHour: number; dreamThreshold: number; dreamTarget: number; dreamDeep: boolean; memoryExtractChars: number; rerankTopN: number; ragTopK: number; ragMinRelevance: number; ragMinSimilarity: number; relatedMinSimilarity: number; relatedMinRelevance: number; rerankEnabled: boolean; contextLimits: Record<ContextLimitKind, ContextLimit>; contextModels: Array<{ label: string; inputChars: number }>; spaceRagBudget: number; notesRagBudget: number; topicMinSimilarity: number; tagMatchSimilarity: number; tagPlaceSimilarity: number; collectionFullTextTokens: number; collectionFullTextTokensCloud: number; collectionExploreMaxSteps: number; collectionExploreMinRelevance: number; researchMaxTokens: number; queryReformulation: boolean; chatTitleModel: boolean; fetchMaxPages: number; fetchSummarizeOverflow: boolean; compressHistoryOverflow: boolean; resourceSummary: boolean; limits: { smallModelInputChars: number; embedInputChars: number; scrapeMaxChars: number; minUrlContextChars: number } }> {
   return requestJson(`${BASE}/admin/settings`, 'Could not load settings')
 }
 
-export async function updateAdminSettings(s: { memoryTokenBudget?: number; userMemoryTokenBudget?: number; dreamHour?: number; dreamThreshold?: number; dreamTarget?: number; dreamDeep?: boolean; memoryExtractChars?: number; rerankTopN?: number; ragTopK?: number; ragMinRelevance?: number; ragMinSimilarity?: number; relatedMinSimilarity?: number; relatedMinRelevance?: number; attachmentChars?: number; spaceRagBudget?: number; notesRagBudget?: number; topicMinSimilarity?: number; tagMatchSimilarity?: number; tagPlaceSimilarity?: number; collectionFullTextTokens?: number; collectionFullTextTokensCloud?: number; collectionExploreMaxSteps?: number; collectionExploreMinRelevance?: number; researchMaxTokens?: number; queryReformulation?: boolean; chatTitleModel?: boolean; rssFeedCharsBudget?: number; fetchMaxPages?: number; fetchMaxUrlContextChars?: number; fetchSummarizeOverflow?: boolean; compressHistoryOverflow?: boolean; resourceSummary?: boolean }): Promise<void> {
+export async function updateAdminSettings(s: { memoryTokenBudget?: number; userMemoryTokenBudget?: number; dreamHour?: number; dreamThreshold?: number; dreamTarget?: number; dreamDeep?: boolean; memoryExtractChars?: number; rerankTopN?: number; ragTopK?: number; ragMinRelevance?: number; ragMinSimilarity?: number; relatedMinSimilarity?: number; relatedMinRelevance?: number; attachmentChars?: number; attachmentContextShare?: number; rssContextShare?: number; urlContextShare?: number; spaceRagBudget?: number; notesRagBudget?: number; topicMinSimilarity?: number; tagMatchSimilarity?: number; tagPlaceSimilarity?: number; collectionFullTextTokens?: number; collectionFullTextTokensCloud?: number; collectionExploreMaxSteps?: number; collectionExploreMinRelevance?: number; researchMaxTokens?: number; queryReformulation?: boolean; chatTitleModel?: boolean; rssFeedCharsBudget?: number; fetchMaxPages?: number; fetchMaxUrlContextChars?: number; fetchSummarizeOverflow?: boolean; compressHistoryOverflow?: boolean; resourceSummary?: boolean }): Promise<void> {
   await send(`${BASE}/admin/settings`, 'Could not save settings', { method: 'PATCH', json: s })
 }
 
@@ -601,7 +602,7 @@ export async function resetSearchPolicy(): Promise<void> {
   await send(`${BASE}/admin/search`, 'Could not reset the search policy', { method: 'DELETE' })
 }
 
-export async function fetchLlmCatalogue(): Promise<{ catalogue: LlmCatalogue; keys: Record<string, boolean> }> {
+export async function fetchLlmCatalogue(): Promise<{ catalogue: LlmCatalogue; keys: Record<string, boolean>; defaults: DefaultModels; envModels: Record<DefaultModelRole, string | null> }> {
   return requestJson(`${BASE}/admin/llm-catalogue`, 'Could not load the model catalogue')
 }
 
@@ -613,7 +614,8 @@ export async function saveLlmCatalogue(catalogue: LlmCatalogue): Promise<void> {
   })
   if (res.ok) return
   // zValidator answers with the ZodError, whose message is the issue list as JSON; surface the first.
-  const body = await res.json().catch(() => null) as { error?: { message?: string } } | null
+  const body = await res.json().catch(() => null) as { error?: string | { message?: string } } | null
+  if (typeof body?.error === 'string') throw new Error(body.error)
   let issue: { message: string; path?: unknown[] } | undefined
   try { issue = JSON.parse(body?.error?.message ?? '')[0] } catch { issue = undefined }
   throw new Error(issue ? `Rejected: ${catalogueFieldName(issue.path)}${issue.message}` : 'The catalogue was rejected — check the values')
@@ -636,6 +638,16 @@ export function catalogueFieldName(path?: unknown[]): string {
 
 export async function testCloudModel(modelId: string): Promise<{ ok: boolean; ms: number; info: string }> {
   return requestJson(`${BASE}/admin/llm-catalogue/test`, 'Could not test the model', { method: 'POST', json: { modelId } })
+}
+
+export async function saveDefaultModels(defaults: DefaultModels): Promise<void> {
+  await requestJson(`${BASE}/admin/default-models`, 'Could not save the default models', { method: 'PUT', json: defaults })
+}
+
+/** The models a saved provider offers, as it lists them. */
+export async function listCloudModels(providerId: string): Promise<ListedModel[]> {
+  const { models } = await requestJson<{ models: ListedModel[] }>(`${BASE}/admin/llm-catalogue/list`, 'Could not list the models', { method: 'POST', json: { providerId } })
+  return models
 }
 
 export async function fetchLlmUsage(): Promise<{ month: string; access: Record<string, LlmAccess>; usage: UsageRow[] }> {
@@ -1091,6 +1103,8 @@ export interface Monitor {
   preferredHour?: number | null
   timezone?: string | null
   feedSources?: string[] | null
+  /** The catalogue model it runs on; null for the default one. */
+  modelId?: string | null
   isGlobal: boolean
   spaceId?: string | null
   enabled: boolean
@@ -1098,6 +1112,10 @@ export interface Monitor {
   lastRunAt?: number
   createdAt: number
   subscribed?: boolean
+  /** A run is under way for this user. */
+  running?: boolean
+  /** The latest run failed (since the server started). */
+  runFailed?: boolean
 }
 
 export interface MonitorRun {
@@ -1123,6 +1141,7 @@ export async function deleteMonitor(id: string): Promise<void> {
   await send(`${BASE}/monitors/${id}`, 'Could not delete the monitor', { method: 'DELETE' })
 }
 
+/** Starts a run and returns at once; `fetchMonitors` tells when it has finished. */
 export async function triggerMonitorRun(id: string): Promise<void> {
   await send(`${BASE}/monitors/${id}/run`, 'Run failed', { method: 'POST' })
 }

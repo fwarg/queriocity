@@ -99,7 +99,7 @@ describe('summarizeContent bounds', () => {
   })
 
   test('tells the model how much of the page went unread', async () => {
-    // 90k of page against 6 chunks of SMALL_MODEL_INPUT_CHARS — the tail cannot be covered, and
+    // 90k of page against 6 chunks of smallModelInputChars — the tail cannot be covered, and
     // silently dropping it makes an unread section indistinguishable from an absent one.
     const [out] = await processUrlsForContext(urls(1, 90_000), AMPLE_BUDGET, true, 12_000)
     expect(out.content).toEndWith('may contain relevant information.]')
